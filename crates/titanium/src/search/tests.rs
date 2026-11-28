@@ -906,6 +906,7 @@ fn refactor_bit_identical_to_origin_main() {
         kb.v[K_ROOT_LMR] = 0;
         kb.v[K_ROOT_TT] = 0;
         kb.v[K_SE_D] = 0;
+        kb.v[K_SLMR] = 0;
     }
     let b0 = Board::start();
     let r0 = s.search(&b0, &lim);
@@ -1026,25 +1027,34 @@ fn exp_search_fixes_v2_default_parity_and_smoke() {
 fn smart_lmr_default_parity_and_smoke() {
     let b = Board::start();
     let mut s_def = Searcher::with_tt_bits(16);
-    let mut s_zero = Searcher::with_tt_bits(16);
+    let mut s_exp = Searcher::with_tt_bits(16);
     assert_eq!(
-        parse_knobs("slmr=0,slmr_base=0,slmr_div=220,slmr_pol=0,slmr_hist=0,slmr_pv=0,slmr_imp=0,slmr_dis=0,slmr_dsoft=0,slmr_cap=0")
+        parse_knobs("slmr=1,slmr_base=20,slmr_div=220,slmr_pol=20,slmr_hist=32,slmr_pv=64,slmr_imp=32,slmr_dis=16,slmr_dsoft=12,slmr_cap=0")
             .unwrap(),
         [KNOB_DEFAULT; KNOB_BUCKETS]
     );
-    for kb in &mut s_zero.knobs {
-        assert_eq!(kb.v[K_SLMR], 0);
-        kb.v[K_SLMR] = 0;
+    for kb in &mut s_exp.knobs {
+        assert_eq!(kb.v[K_SLMR], 1);
+        kb.v[K_SLMR] = 1;
+        kb.v[K_SLMR_BASE] = 20;
+        kb.v[K_SLMR_DIV] = 220;
+        kb.v[K_SLMR_POL] = 20;
+        kb.v[K_SLMR_HIST] = 32;
+        kb.v[K_SLMR_PV] = 64;
+        kb.v[K_SLMR_IMP] = 32;
+        kb.v[K_SLMR_DIS] = 16;
+        kb.v[K_SLMR_DSOFT] = 12;
+        kb.v[K_SLMR_CAP] = 0;
     }
 
     let lim5 = no_time(5);
     let rc1 = s_def.search(&b, &lim5);
-    let rc2 = s_zero.search(&b, &lim5);
+    let rc2 = s_exp.search(&b, &lim5);
     assert_eq!((rc1.nodes, rc1.score, rc1.best), (rc2.nodes, rc2.score, rc2.best));
     s_def.reset_for_new_game();
-    s_zero.reset_for_new_game();
+    s_exp.reset_for_new_game();
     let rb1 = s_def.search_bz(&b, &lim5);
-    let rb2 = s_zero.search_bz(&b, &lim5);
+    let rb2 = s_exp.search_bz(&b, &lim5);
     assert_eq!((rb1.nodes, rb1.score, rb1.best), (rb2.nodes, rb2.score, rb2.best));
 
     // Monotonicity checks on smart_reduction + depth softening & relative cap.
