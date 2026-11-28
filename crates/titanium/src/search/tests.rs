@@ -1088,6 +1088,21 @@ fn smart_lmr_default_parity_and_smoke() {
     assert!(super::lmr::smart_reduction(cap_p, 14, 30, 256, 0, false, true, 0, false) <= (14 * 34) / 100);
     assert!(super::lmr::smart_reduction(cap_p, 28, 30, 256, 0, false, true, 0, false) <= (28 * 34) / 100);
 
+    let sat_p = super::lmr::SmartLmrParams { hist: 48, ..base_p };
+    let r_zero_h = super::lmr::smart_reduction(sat_p, 12, 12, 128, 0, false, false, 0, false);
+    let r_max_h = super::lmr::smart_reduction(
+        sat_p,
+        12,
+        12,
+        128,
+        super::lmr::STAT_HIST_MAX as i16,
+        false,
+        false,
+        0,
+        false,
+    );
+    assert!(r_zero_h - r_max_h <= 2, "saturated stat_hist must reduce LMR by <= 2 plies");
+
     let nn = crate::nnue::Nnue::bundled();
     let mut s_on = Searcher::with_tt_bits_unconfigured(16);
     s_on.set_nnue(Some(&nn));

@@ -58,7 +58,7 @@ pub(super) fn smart_reduction(
         p.base + (depth as i32 * 64 * i) / (p.half.max(1) + i)
     };
     r_fp += (logit_gap_64 * p.pol) >> 6;
-    r_fp -= (stat_h as i32 * p.hist) >> 10;
+    r_fp -= (stat_h as i32 * p.hist) >> 13;
     if is_pv {
         r_fp -= p.pv;
     }
