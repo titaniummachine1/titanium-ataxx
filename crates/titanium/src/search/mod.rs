@@ -53,6 +53,7 @@ pub(super) struct MoveStack {
     pub(super) path_hash: Box<[u64; MAX_PLY]>,
     pub(super) rep_base: Box<[u32; MAX_PLY]>,
     pub(super) imp: Box<[u8; MAX_PLY]>,
+    pub(super) excluded_mv: Box<[u32; MAX_PLY]>,
 }
 
 impl MoveStack {
@@ -65,6 +66,7 @@ impl MoveStack {
             path_hash: Box::new([0u64; MAX_PLY]),
             rep_base: Box::new([0u32; MAX_PLY]),
             imp: Box::new([3u8; MAX_PLY]),
+            excluded_mv: Box::new([0u32; MAX_PLY]),
         }
     }
 }

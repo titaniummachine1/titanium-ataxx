@@ -5,7 +5,8 @@ use super::eval::evaluate;
 use super::knobs::{
     knob_bucket, K_CONT_HIST, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
     K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_LMR, K_IMP_RFP, K_LMP, K_LMR_HALF, K_LMR_HIST, K_LMR_MIN,
-    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SN_BIAS, K_SN_D1,
+    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_PVS_DEDUP, K_RFP, K_RFP_DIS, K_SE_D,
+    K_SE_M, K_SN_BIAS, K_SN_D1,
 };
 use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE};
 use super::tt::{
@@ -87,36 +88,45 @@ impl Searcher<'_> {
         let mut tainted = BZ && at_bz_horizon;
 
         // TT probe and IIR on TT miss.
+        let excluded = self.stack.excluded_mv[ply as usize];
         let is_pv = beta - alpha > 1;
         let alpha_orig = alpha;
         let mut tt_mv: u32 = 0;
+        let mut tt_entry_depth: u32 = 0;
+        let mut tt_entry_score: i32 = 0;
+        let mut tt_entry_flag: u8 = 0;
         let mut depth = depth;
         let kbi = knob_bucket(b.empty().count_ones());
-        if let Some(e) = self.tt.probe_e(b.hash, b.empty().count_ones() as u8) {
-            tt_mv = e.mv;
-            if !(BZ && (n_banned > 0 || at_bz_horizon)) && e.depth as u32 >= depth {
-                let s = score_from_tt(e.score, ply);
-                let cut = if !is_pv {
-                    e.flag == FLAG_EXACT
-                        || (e.flag == FLAG_LOWER && s >= beta)
-                        || (e.flag == FLAG_UPPER && s <= alpha)
-                } else {
-                    ply == 1
-                        && alpha <= -MATE_BOUND
-                        && beta < MATE_BOUND
-                        && e.flag != FLAG_UPPER
-                        && s >= beta
-                };
-                if cut {
-                    if s.abs() < MATE_BOUND || (MATE - s.abs()) as u32 >= depth {
-                        self.heuristic_used = true;
+        if excluded == 0 {
+            if let Some(e) = self.tt.probe_e(b.hash, b.empty().count_ones() as u8) {
+                tt_mv = e.mv;
+                tt_entry_depth = e.depth as u32;
+                tt_entry_score = score_from_tt(e.score, ply);
+                tt_entry_flag = e.flag;
+                if !(BZ && (n_banned > 0 || at_bz_horizon)) && tt_entry_depth >= depth {
+                    let s = tt_entry_score;
+                    let cut = if !is_pv {
+                        e.flag == FLAG_EXACT
+                            || (e.flag == FLAG_LOWER && s >= beta)
+                            || (e.flag == FLAG_UPPER && s <= alpha)
+                    } else {
+                        ply == 1
+                            && alpha <= -MATE_BOUND
+                            && beta < MATE_BOUND
+                            && e.flag != FLAG_UPPER
+                            && s >= beta
+                    };
+                    if cut {
+                        if s.abs() < MATE_BOUND || (MATE - s.abs()) as u32 >= depth {
+                            self.heuristic_used = true;
+                        }
+                        self.work_add(|w| w.tt_cuts += 1);
+                        return s;
                     }
-                    self.work_add(|w| w.tt_cuts += 1);
-                    return s;
                 }
+            } else if depth >= self.knobs[kbi].v[K_IIR] as u32 && !at_bz_horizon {
+                depth -= 1;
             }
-        } else if depth >= self.knobs[kbi].v[K_IIR] as u32 && !at_bz_horizon {
-            depth -= 1;
         }
 
         let (raw, node_dis) = if pre != i32::MIN {
@@ -137,7 +147,8 @@ impl Searcher<'_> {
         let cont_w = self.knobs[kbi].v[K_CONT_HIST];
 
         // Reverse futility pruning (fail-low): standing pat + margin still below alpha.
-        if !is_pv
+        if excluded == 0
+            && !is_pv
             && null_allowed
             && !(BZ && (n_banned > 0 || at_bz_horizon))
             && ply > 0
@@ -165,7 +176,7 @@ impl Searcher<'_> {
         }
 
         // Null-move pruning (R = 3) when enough clone targets remain and board isn't forced-pass dense.
-        if null_allowed && !BZ && depth > 2 && beta.abs() < MATE_BOUND {
+        if excluded == 0 && null_allowed && !BZ && depth > 2 && beta.abs() < MATE_BOUND {
             let clone_targets = (box1(b.occ[b.turn as usize]) & b.empty()).count_ones();
             if clone_targets >= 11
                 && (b.piece_cnt[0] as u32 + b.piece_cnt[1] as u32) * 50 < 26 * SQUARES as u32
@@ -189,7 +200,8 @@ impl Searcher<'_> {
         }
 
         // ProbCut: shallow null-window check at elevated beta scaled by disagreement.
-        if null_allowed
+        if excluded == 0
+            && null_allowed
             && !(BZ && (n_banned > 0 || at_bz_horizon))
             && ply > 0
             && depth >= self.knobs[kbi].v[K_PC_D] as u32
@@ -239,7 +251,7 @@ impl Searcher<'_> {
         let mut best_mv: u32 = 0xFFFF;
         let mut move_idx = 0usize;
         let mut rep_skipped = false;
-        let mut skip_tt_mv: u32 = 0;
+        let mut skip_tt_mv: u32 = excluded;
 
         // Pre-movegen TT move fast path: try to cut off before generating all moves.
         if tt_mv != 0 {
@@ -263,6 +275,40 @@ impl Searcher<'_> {
                     }
                 }
                 if !is_rep {
+                    let mut tt_ext: u32 = 0;
+                    let se_d = self.knobs[kbi].v[K_SE_D];
+                    if se_d > 0
+                        && excluded == 0
+                        && ply > 0
+                        && depth >= se_d as u32
+                        && tt_entry_depth >= depth.saturating_sub(3)
+                        && tt_entry_flag != FLAG_UPPER
+                        && tt_entry_score.abs() < MATE_BOUND
+                        && !(BZ && (n_banned > 0 || at_bz_horizon))
+                        && (ply as usize) < MAX_PLY - 4
+                    {
+                        let se_m = self.knobs[kbi].v[K_SE_M];
+                        let s_beta = (tt_entry_score - se_m * depth as i32).max(-MATE_BOUND + 1);
+                        let s_depth = (depth - 1) / 2;
+                        self.stack.pre_eval[ply as usize] = pack_eval_dis(static_eval, node_dis);
+                        self.stack.excluded_mv[ply as usize] = tt_mv;
+                        let s_score = self.negamax::<BZ>(b, s_beta - 1, s_beta, s_depth, ply, false);
+                        self.stack.excluded_mv[ply as usize] = 0;
+                        let se_tainted = BZ && self.bz_ply[ply as usize].tainted;
+                        if BZ {
+                            self.bz_ply[ply as usize].tainted = false;
+                        }
+                        if self.stop {
+                            return 0;
+                        }
+                        if s_score < s_beta {
+                            tt_ext = 1;
+                            self.heuristic_used = true;
+                        } else if !is_pv && !se_tainted && s_beta >= beta && s_score < MATE_BOUND {
+                            self.heuristic_used = true;
+                            return s_beta;
+                        }
+                    }
                     let child = b.make(m);
                     self.nodes += 1;
                     if !BZ && !m.is_clone() && self.is_classic_rep(ply, child.hash) {
@@ -277,8 +323,14 @@ impl Searcher<'_> {
                         } else {
                             self.push_classic_rep_path(m, child.hash, ply);
                         }
-                        let score =
-                            -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
+                        let score = -self.negamax::<BZ>(
+                            &child,
+                            -beta,
+                            -alpha,
+                            depth - 1 + tt_ext,
+                            ply + 1,
+                            true,
+                        );
                         if self.stop {
                             return 0;
                         }
@@ -551,7 +603,8 @@ impl Searcher<'_> {
                 if BZ && self.bz_ply[ply as usize + 1].tainted {
                     tainted = true;
                 }
-                if score > alpha {
+                let pvs_dedup = self.knobs[kbi].v[K_PVS_DEDUP] > 0;
+                if score > alpha && (!pvs_dedup || new_depth < depth as i32 || is_pv) {
                     self.stack.pre_eval[ply as usize + 1] = child_eval;
                     score = -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
                     if self.stop {
@@ -588,7 +641,7 @@ impl Searcher<'_> {
         }
 
         if best == i32::MIN {
-            if BZ {
+            if BZ && excluded == 0 {
                 self.bz_ply[ply as usize].tainted = true;
             }
             return -MATE + ply as i32;
@@ -607,7 +660,7 @@ impl Searcher<'_> {
         if BZ {
             self.bz_ply[ply as usize].tainted = tainted;
         }
-        if !rep_skipped && !(BZ && tainted) {
+        if excluded == 0 && !rep_skipped && !(BZ && tainted) {
             self.finish_node(b, alpha_orig, beta, best, best_mv, depth, ply);
         }
         best

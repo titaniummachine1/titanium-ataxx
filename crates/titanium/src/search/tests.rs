@@ -979,3 +979,41 @@ fn exp_search_knobs_default_zero_and_enabled_smoke() {
     let re = s_on.search(&end40, &no_time(40));
     assert!(re.best.is_some());
 }
+
+#[test]
+fn exp_search_fixes_v2_default_parity_and_smoke() {
+    let b = Board::start();
+    let mut s_def = Searcher::with_tt_bits(16);
+    let mut s_zero = Searcher::with_tt_bits(16);
+    for kb in &mut s_zero.knobs {
+        kb.v[K_PVS_DEDUP] = 0;
+        kb.v[K_ROOT_POL] = 0;
+        kb.v[K_ROOT_LMR] = 0;
+        kb.v[K_ROOT_TT] = 0;
+        kb.v[K_SE_D] = 0;
+    }
+    let lim5 = no_time(5);
+    let rc1 = s_def.search(&b, &lim5);
+    let rc2 = s_zero.search(&b, &lim5);
+    assert_eq!((rc1.nodes, rc1.score, rc1.best), (rc2.nodes, rc2.score, rc2.best));
+    s_def.reset_for_new_game();
+    s_zero.reset_for_new_game();
+    let rb1 = s_def.search_bz(&b, &lim5);
+    let rb2 = s_zero.search_bz(&b, &lim5);
+    assert_eq!((rb1.nodes, rb1.score, rb1.best), (rb2.nodes, rb2.score, rb2.best));
+
+    let nn = crate::nnue::Nnue::bundled();
+    let mut s_on = Searcher::with_tt_bits_unconfigured(16);
+    s_on.set_nnue(Some(&nn));
+    s_on.knobs = parse_knobs("pvs_dedup=1,root_pol=1,root_lmr=1,root_tt=1,se_d=5,se_m=2").unwrap();
+    let rc = s_on.search(&b, &no_time(8));
+    assert!(rc.best.is_some() && rc.depth == 8);
+    s_on.reset_for_new_game();
+    let rb = s_on.search_bz(&b, &no_time(8));
+    assert!(rb.best.is_some() && rb.depth == 8);
+
+    let end40 = Board::from_ataxx_fen("xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/oooo3 x 0 1").unwrap();
+    s_on.reset_for_new_game();
+    let re = s_on.search_bz(&end40, &no_time(40));
+    assert!(re.best.is_some());
+}

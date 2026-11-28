@@ -1,8 +1,12 @@
 //! Root iterative-deepening search, Botzone rule setup, PV reconstruction, and entrypoints.
 
 use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, BzPly};
-use super::knobs::{fut_sn_on, knob_bucket, K_ASP_W, K_ROOT_PVS};
+use super::knobs::{
+    fut_sn_on, knob_bucket, K_ASP_W, K_LMR_HALF, K_LMR_MIN, K_POL, K_ROOT_LMR, K_ROOT_POL,
+    K_ROOT_PVS, K_ROOT_TT,
+};
 use super::order::gen_and_score_into;
+use super::tt::{score_to_tt, FLAG_EXACT};
 use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
 use crate::board::{Board, Move};
@@ -177,12 +181,35 @@ impl Searcher<'_> {
                 *h = ((*h as i32 * 3) / 4) as i16;
             }
         }
+        let root_kbi = knob_bucket(b.empty().count_ones());
+        let root_pol = self.knobs[root_kbi].v[K_ROOT_POL] > 0;
+        let root_lmr = self.knobs[root_kbi].v[K_ROOT_LMR] > 0;
+        let root_tt_store = self.knobs[root_kbi].v[K_ROOT_TT] > 0;
         let root_tt = self.tt.probe_e(b.hash, b.empty().count_ones() as u8);
         let tt_mv = root_tt.map(|e| e.mv).unwrap_or(0);
         {
+            let active_pol = if root_pol && self.nnue.is_some() {
+                if self.pol_explicit {
+                    self.policy
+                } else {
+                    self.owned_policy.as_ref()
+                }
+            } else {
+                None
+            };
             let (kill, hist) = (&self.killers, &self.history);
             let root = &mut self.stack.lists[0];
-            gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None, None);
+            if let Some(pol) = active_pol {
+                let k = self.knobs[root_kbi].v[K_POL];
+                let w = if k == 100 {
+                    self.pol_w
+                } else {
+                    self.pol_w * k as f32 / 100.0
+                };
+                gen_and_score_into::<false, true>(b, root, tt_mv, 0, kill, hist, None, Some((pol.head(b), w)));
+            } else {
+                gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None, None);
+            }
         }
         let n_root = self.stack.lists[0].len();
         if n_root == 0 {
@@ -264,11 +291,13 @@ impl Searcher<'_> {
 
         let mut has_completed_iter = false;
         result.iters = Vec::with_capacity(24);
-        let root_kbi = knob_bucket(b.empty().count_ones());
         let asp_w = self.knobs[root_kbi].v[K_ASP_W];
         let root_pvs = self.knobs[root_kbi].v[K_ROOT_PVS] > 0;
+        let root_lmr_min = self.knobs[root_kbi].v[K_LMR_MIN] as usize;
+        let root_lmr_half = self.knobs[root_kbi].v[K_LMR_HALF];
         self.stack.static_evals[0] = i32::MIN;
         self.stack.prev_to[0] = 255;
+        self.stack.excluded_mv.fill(0);
 
         for depth in 1..=limits.max_depth.max(1) {
             self.heuristic_used = false;
@@ -287,8 +316,9 @@ impl Searcher<'_> {
             };
             let mut best_this = None;
             let mut best_score = i32::MIN;
-            let mut fh_fallback: Option<(Move, i32)> = None;
+            let mut root_tainted = false;
             let rfh: u8;
+            let mut fh_fallback: Option<(Move, i32)> = None;
             self.stack.path_hash[0] = b.hash;
             self.stack.rep_base[0] = 0;
             loop {
@@ -296,6 +326,8 @@ impl Searcher<'_> {
                     self.bz_banned.clear();
                     self.bz_ply[0] = BzPly::default();
                 }
+                let mut iter_tainted =
+                    BZ && (n_root_banned > 0 || u32::from(depth) >= self.bz_max_plies);
                 let mut alpha = asp_alpha;
                 let mut iter_best = None;
                 let mut iter_best_score = i32::MIN;
@@ -323,14 +355,40 @@ impl Searcher<'_> {
                     }
                     let mut score;
                     if root_pvs && i > 0 {
+                        let mut scout_depth = u32::from(depth - 1);
+                        if root_lmr
+                            && depth >= 3
+                            && i >= root_lmr_min
+                            && alpha.abs() < MATE_BOUND
+                            && iter_best_score > -MATE_BOUND
+                        {
+                            let r_cnt = (i - root_lmr_min) as i32;
+                            let reduced = (i32::from(depth) * root_lmr_half
+                                / (root_lmr_half + r_cnt))
+                                .clamp(1, i32::from(depth));
+                            scout_depth = (reduced - 1) as u32;
+                            if scout_depth < u32::from(depth - 1) {
+                                self.heuristic_used = true;
+                            }
+                        }
                         score = -self.negamax::<BZ>(
                             &child,
                             (-alpha - 1).max(-INF),
                             (-alpha).min(INF),
-                            u32::from(depth - 1),
+                            scout_depth,
                             1,
                             true,
                         );
+                        if !self.stop && score > alpha && scout_depth < u32::from(depth - 1) {
+                            score = -self.negamax::<BZ>(
+                                &child,
+                                (-alpha - 1).max(-INF),
+                                (-alpha).min(INF),
+                                u32::from(depth - 1),
+                                1,
+                                true,
+                            );
+                        }
                         if !self.stop && score > alpha {
                             score = -self.negamax::<BZ>(
                                 &child,
@@ -353,6 +411,9 @@ impl Searcher<'_> {
                     }
                     if self.stop {
                         break;
+                    }
+                    if BZ && self.bz_ply[1].tainted {
+                        iter_tainted = true;
                     }
                     if score > iter_best_score {
                         iter_best_score = score;
@@ -377,6 +438,7 @@ impl Searcher<'_> {
                 }
                 if self.stop {
                     rfh = iter_rfh;
+                    root_tainted = iter_tainted;
                     if iter_best.is_some() {
                         best_this = iter_best;
                         best_score = iter_best_score;
@@ -411,6 +473,7 @@ impl Searcher<'_> {
                 best_this = iter_best;
                 best_score = iter_best_score;
                 rfh = iter_rfh;
+                root_tainted = iter_tainted;
                 break;
             }
             if let Some(m) = best_this {
@@ -451,6 +514,17 @@ impl Searcher<'_> {
                                 root_moves[pos] = root_moves[0];
                                 root_moves[0] = m;
                             }
+                        }
+                        if root_tt_store && banned_root.is_empty() && !(BZ && root_tainted) {
+                            self.tt.store_e(
+                                b.hash,
+                                m.to_u32(),
+                                score_to_tt(best_score, 0),
+                                depth,
+                                FLAG_EXACT,
+                                b.empty().count_ones() as u8,
+                                3,
+                            );
                         }
                     }
                 }
