@@ -19,7 +19,7 @@ pub struct Knobs {
 }
 
 pub const KNOB_BUCKETS: usize = 16;
-pub const NKNOB: usize = 46;
+pub const NKNOB: usize = 48;
 
 pub const KNOB_NAMES: [&str; NKNOB] = [
     "rfp1", "rfp2", "rfp3", "rfp4", "rfp_dis", "iir", "pc_d", "pc_r", "pc_t", "pc_k", "lmr_min",
@@ -27,6 +27,7 @@ pub const KNOB_NAMES: [&str; NKNOB] = [
     "fp_base", "fp_mul", "fp_min", "sn_d1", "sn_bias", "imp_rfp", "imp_lmr", "lmr_hist", "lmr_pv",
     "cont_hist", "asp_w", "root_pvs", "root_pol", "root_lmr", "root_tt", "se_d", "se_m",
     "slmr", "slmr_base", "slmr_div", "slmr_pol", "slmr_hist", "slmr_pv", "slmr_imp", "slmr_dis",
+    "slmr_dsoft", "slmr_cap",
 ];
 
 pub(super) const K_RFP: usize = 0;
@@ -70,13 +71,15 @@ pub(super) const K_SLMR_HIST: usize = 42;
 pub(super) const K_SLMR_PV: usize = 43;
 pub(super) const K_SLMR_IMP: usize = 44;
 pub(super) const K_SLMR_DIS: usize = 45;
+pub(super) const K_SLMR_DSOFT: usize = 46;
+pub(super) const K_SLMR_CAP: usize = 47;
 
 pub const KNOB_DEFAULT: Knobs = Knobs {
     v: [
         RFP_MARGINS[0], RFP_MARGINS[1], RFP_MARGINS[2], RFP_MARGINS[3], DIS_RFP_NUM, 4, PC_D as i32,
         PC_R as i32, PC_T, PC_K, MB_LMR_MIN_IDX as i32, MB_LMR_HALFLIFE, MB_FUT_MIN_IDX as i32,
         MB_FUT_DIV, DIS_FUT_NUM, 300, 100, 0, 0, 0, 0, 0, 0, 2, 55, 75, 0, 0, 0, 0, 0, 40, 1, 1,
-        1, 1, 7, 2, 0, 0, 220, 0, 0, 0, 0, 0,
+        1, 1, 7, 2, 0, 0, 220, 0, 0, 0, 0, 0, 0, 0,
     ],
 };
 
@@ -86,7 +89,7 @@ const KNOB_RANGE: [(i32, i32); NKNOB] = [
     (0, 256), (0, 256), (0, 256), (0, 8), (0, 5000), (0, 5000), (1, 256), (0, 500), (0, 300),
     (0, 1000), (0, 128), (0, 10000), (0, 1), (0, 128), (0, 1000), (0, 1), (0, 1), (0, 1), (0, 1),
     (0, 32), (1, 100), (0, 2), (-128, 256), (50, 1000), (0, 256), (0, 256), (0, 256), (0, 256),
-    (0, 256),
+    (0, 256), (0, 500), (0, 100),
 ];
 
 static KNOB_TABLE: std::sync::OnceLock<[Knobs; KNOB_BUCKETS]> = std::sync::OnceLock::new();

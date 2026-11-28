@@ -1028,7 +1028,7 @@ fn smart_lmr_default_parity_and_smoke() {
     let mut s_def = Searcher::with_tt_bits(16);
     let mut s_zero = Searcher::with_tt_bits(16);
     assert_eq!(
-        parse_knobs("slmr=0,slmr_base=0,slmr_div=220,slmr_pol=0,slmr_hist=0,slmr_pv=0,slmr_imp=0,slmr_dis=0")
+        parse_knobs("slmr=0,slmr_base=0,slmr_div=220,slmr_pol=0,slmr_hist=0,slmr_pv=0,slmr_imp=0,slmr_dis=0,slmr_dsoft=0,slmr_cap=0")
             .unwrap(),
         [KNOB_DEFAULT; KNOB_BUCKETS]
     );
@@ -1047,7 +1047,7 @@ fn smart_lmr_default_parity_and_smoke() {
     let rb2 = s_zero.search_bz(&b, &lim5);
     assert_eq!((rb1.nodes, rb1.score, rb1.best), (rb2.nodes, rb2.score, rb2.best));
 
-    // Monotonicity checks on smart_reduction.
+    // Monotonicity checks on smart_reduction + depth softening & relative cap.
     let base_p = super::lmr::SmartLmrParams {
         mode: 1,
         base: 16,
@@ -1058,6 +1058,8 @@ fn smart_lmr_default_parity_and_smoke() {
         pv: 64,
         imp: 32,
         dis: 24,
+        dsoft: 0,
+        cap: 0,
     };
     let r_low_gap = super::lmr::smart_reduction(base_p, 8, 6, 0, 0, false, false, 100, false);
     let r_hi_gap = super::lmr::smart_reduction(base_p, 8, 6, 192, 0, false, false, 100, false);
@@ -1071,6 +1073,21 @@ fn smart_lmr_default_parity_and_smoke() {
     let r_kill = super::lmr::smart_reduction(base_p, 8, 6, 64, 0, false, false, 100, true);
     assert!(r_kill <= r_npv);
 
+    let dsoft_p = super::lmr::SmartLmrParams { dsoft: 24, ..base_p };
+    assert_eq!(
+        super::lmr::smart_reduction(dsoft_p, 9, 12, 128, 0, false, true, 0, false),
+        super::lmr::smart_reduction(base_p, 9, 12, 128, 0, false, true, 0, false),
+        "dsoft must be exact at depth <= 9"
+    );
+    assert!(
+        super::lmr::smart_reduction(dsoft_p, 16, 20, 128, 0, false, true, 0, false)
+            <= super::lmr::smart_reduction(base_p, 16, 20, 128, 0, false, true, 0, false),
+        "dsoft must reduce <= base_p at depth >= 14"
+    );
+    let cap_p = super::lmr::SmartLmrParams { cap: 34, ..base_p };
+    assert!(super::lmr::smart_reduction(cap_p, 14, 30, 256, 0, false, true, 0, false) <= (14 * 34) / 100);
+    assert!(super::lmr::smart_reduction(cap_p, 28, 30, 256, 0, false, true, 0, false) <= (28 * 34) / 100);
+
     let nn = crate::nnue::Nnue::bundled();
     let mut s_on = Searcher::with_tt_bits_unconfigured(16);
     s_on.set_nnue(Some(&nn));
@@ -1079,7 +1096,7 @@ fn smart_lmr_default_parity_and_smoke() {
     for spec in [
         "slmr=1,slmr_base=24,slmr_div=220,slmr_pv=64,slmr_imp=32",
         "slmr=1,slmr_base=16,slmr_div=240,slmr_pol=28,slmr_hist=64,slmr_pv=64,slmr_imp=32,slmr_dis=24",
-        "slmr=1,slmr_base=28,slmr_div=190,slmr_pol=36,slmr_hist=80,slmr_pv=64,slmr_imp=48,slmr_dis=24",
+        "slmr=1,slmr_base=28,slmr_div=190,slmr_pol=36,slmr_hist=80,slmr_pv=64,slmr_imp=48,slmr_dis=24,slmr_dsoft=20,slmr_cap=35",
         "slmr=2,slmr_base=0,slmr_pol=28,slmr_hist=64,slmr_pv=64,slmr_imp=32,slmr_dis=24",
     ] {
         s_on.knobs = parse_knobs(spec).unwrap();

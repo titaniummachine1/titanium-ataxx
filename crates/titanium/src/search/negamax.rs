@@ -6,8 +6,8 @@ use super::knobs::{
     knob_bucket, K_CONT_HIST, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
     K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_LMR, K_IMP_RFP, K_LMP, K_LMR_HALF, K_LMR_HIST, K_LMR_MIN,
     K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SLMR,
-    K_SLMR_BASE, K_SLMR_DIS, K_SLMR_DIV, K_SLMR_HIST, K_SLMR_IMP, K_SLMR_POL, K_SLMR_PV,
-    K_SN_BIAS, K_SN_D1,
+    K_SLMR_BASE, K_SLMR_CAP, K_SLMR_DIS, K_SLMR_DIV, K_SLMR_DSOFT, K_SLMR_HIST, K_SLMR_IMP,
+    K_SLMR_POL, K_SLMR_PV, K_SN_BIAS, K_SN_D1,
 };
 use super::lmr::{smart_reduction, update_stat_hist, SmartLmrParams};
 use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE, ORD_KILLER};
@@ -597,6 +597,8 @@ impl Searcher<'_> {
                         pv: kn[K_SLMR_PV],
                         imp: kn[K_SLMR_IMP],
                         dis: kn[K_SLMR_DIS],
+                        dsoft: kn[K_SLMR_DSOFT],
+                        cap: kn[K_SLMR_CAP],
                     },
                     depth,
                     move_idx,

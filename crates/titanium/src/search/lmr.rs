@@ -31,6 +31,8 @@ pub(super) struct SmartLmrParams {
     pub(super) pv: i32,
     pub(super) imp: i32,
     pub(super) dis: i32,
+    pub(super) dsoft: i32,
+    pub(super) cap: i32,
 }
 
 /// Compute non-negative whole-ply reduction in `1/64`-ply units before shifting.
@@ -48,8 +50,9 @@ pub(super) fn smart_reduction(
     is_killer: bool,
 ) -> i32 {
     let mut r_fp = if p.mode == 1 {
+        let div_eff = p.div.max(1) + depth.saturating_sub(9) as i32 * p.dsoft;
         let base_ln = ln_table()[depth.min(63) as usize][move_idx.min(63)];
-        p.base + (base_ln * 100) / p.div.max(1)
+        p.base + (base_ln * 100) / div_eff
     } else {
         let i = move_idx as i32;
         p.base + (depth as i32 * 64 * i) / (p.half.max(1) + i)
@@ -66,7 +69,12 @@ pub(super) fn smart_reduction(
     if is_killer {
         r_fp -= 48;
     }
-    (r_fp >> 6).max(0)
+    let mut r = (r_fp >> 6).max(0);
+    if p.cap > 0 {
+        let max_r = (depth as i32 * p.cap) / 100;
+        r = r.min(max_r);
+    }
+    r
 }
 
 /// Bounded Stockfish-style gravity update on quiet/tactical history (`[-STAT_HIST_MAX, STAT_HIST_MAX]`).
