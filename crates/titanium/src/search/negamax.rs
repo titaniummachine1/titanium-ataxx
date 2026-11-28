@@ -1,0 +1,701 @@
+//! Core alpha-beta (`negamax`) search, futility reductions, and history/killer bookkeeping.
+
+use super::bz::{bz_terminal_score_counts, placement_snap, terminal_score};
+use super::eval::evaluate;
+use super::knobs::{
+    knob_bucket, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV, K_FUT_EXT,
+    K_FUT_MIN, K_IIR, K_LMP, K_LMR_HALF, K_LMR_MIN, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP,
+    K_RFP_DIS, K_SN_BIAS, K_SN_D1,
+};
+use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE};
+use super::tt::{
+    pack_eval_dis, score_from_tt, score_to_tt, unpack_eval_dis, FLAG_EXACT, FLAG_LOWER,
+    FLAG_UPPER,
+};
+use super::{small_net, Searcher, MATE, MATE_BOUND, MAX_PLY};
+use crate::board::{box1, Board, Move, SQUARES};
+
+impl Searcher<'_> {
+    #[inline]
+    pub(super) fn negamax<const BZ: bool>(
+        &mut self,
+        b: &Board,
+        mut alpha: i32,
+        mut beta: i32,
+        depth: u32,
+        ply: u32,
+        null_allowed: bool,
+    ) -> i32 {
+        self.entered += 1;
+        if BZ {
+            self.bz_ply[ply as usize].tainted = false;
+        }
+        if ply as usize >= MAX_PLY - 1 {
+            self.heuristic_used = true;
+            return self.leaf_eval(b);
+        }
+        // Consume any parent-passed child eval first so early returns never leave it stale.
+        let pre = std::mem::replace(&mut self.stack.pre_eval[ply as usize], i32::MIN);
+        self.check_stop();
+        if self.stop {
+            return 0;
+        }
+        debug_assert!((ply as usize) < MAX_PLY);
+
+        if BZ {
+            let (over, hm0, hm1) = b.bz_status();
+            if over {
+                self.work_add(|w| w.terminals += 1);
+                return bz_terminal_score_counts(b, hm0, hm1, ply);
+            }
+            if ply >= self.bz_max_plies {
+                self.work_add(|w| w.terminals += 1);
+                self.bz_ply[ply as usize].tainted = true;
+                return bz_terminal_score_counts(b, hm0, hm1, ply);
+            }
+        } else if b.game_over() {
+            self.work_add(|w| w.terminals += 1);
+            return terminal_score(b, ply);
+        }
+
+        // Mate distance pruning.
+        alpha = alpha.max(-MATE + ply as i32);
+        beta = beta.min(MATE - (ply as i32 + 1));
+        if alpha >= beta {
+            return alpha;
+        }
+
+        let at_bz_horizon = BZ && ply.saturating_add(depth) >= self.bz_max_plies;
+        let mut cur_v = 0usize;
+        let mut rbase = 0usize;
+        let mut ban_start = 0usize;
+        let mut n_banned = 0usize;
+        let mut banned_overflow = false;
+        if BZ {
+            let bp = self.bz_ply[ply as usize];
+            cur_v = self.bz_base_offset + ply as usize;
+            rbase = bp.rep_base as usize;
+            ban_start = bp.ban_start as usize;
+            if self.bz_start_ply + ply >= 4 && cur_v >= rbase + 4 {
+                let last = self.bz_snaps[cur_v];
+                if self.bz_snaps[rbase..cur_v - 3].contains(&last) {
+                    (n_banned, banned_overflow) =
+                        self.collect_bz_bans_cold(cur_v, rbase, ban_start);
+                }
+            }
+        }
+        let mut tainted = BZ && at_bz_horizon;
+
+        // TT probe and IIR on TT miss.
+        let is_pv = beta - alpha > 1;
+        let alpha_orig = alpha;
+        let mut tt_mv: u32 = 0;
+        let mut depth = depth;
+        let kbi = knob_bucket(b.empty().count_ones());
+        if let Some(e) = self.tt.probe_e(b.hash, b.empty().count_ones() as u8) {
+            tt_mv = e.mv;
+            if !(BZ && (n_banned > 0 || at_bz_horizon)) && e.depth as u32 >= depth {
+                let s = score_from_tt(e.score, ply);
+                let cut = if !is_pv {
+                    e.flag == FLAG_EXACT
+                        || (e.flag == FLAG_LOWER && s >= beta)
+                        || (e.flag == FLAG_UPPER && s <= alpha)
+                } else {
+                    ply == 1
+                        && alpha <= -MATE_BOUND
+                        && beta < MATE_BOUND
+                        && e.flag != FLAG_UPPER
+                        && s >= beta
+                };
+                if cut {
+                    if s.abs() < MATE_BOUND || (MATE - s.abs()) as u32 >= depth {
+                        self.heuristic_used = true;
+                    }
+                    self.work_add(|w| w.tt_cuts += 1);
+                    return s;
+                }
+            }
+        } else if depth >= self.knobs[kbi].v[K_IIR] as u32 && !at_bz_horizon {
+            depth -= 1;
+        }
+
+        let (raw, node_dis) = if pre != i32::MIN {
+            unpack_eval_dis(pre)
+        } else {
+            self.ec_imp = 1;
+            self.leaf_eval_with_dis(b)
+        };
+        let static_eval = raw;
+
+        // Reverse futility pruning (fail-low): standing pat + margin still below alpha.
+        if !is_pv
+            && null_allowed
+            && !(BZ && (n_banned > 0 || at_bz_horizon))
+            && ply > 0
+            && depth <= 4
+            && alpha.abs() < MATE_BOUND
+            && beta.abs() < MATE_BOUND
+            && static_eval
+                + self.knobs[kbi].v[K_RFP + (depth.max(1) - 1) as usize]
+                + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7)
+                < alpha
+        {
+            self.heuristic_used = true;
+            self.work_add(|w| w.rfp_cuts += 1);
+            return alpha;
+        }
+
+        // Null-move pruning (R = 3) when enough clone targets remain and board isn't forced-pass dense.
+        if null_allowed && !BZ && depth > 2 && beta.abs() < MATE_BOUND {
+            let clone_targets = (box1(b.occ[b.turn as usize]) & b.empty()).count_ones();
+            if clone_targets >= 11
+                && (b.piece_cnt[0] as u32 + b.piece_cnt[1] as u32) * 50 < 26 * SQUARES as u32
+            {
+                let child = b.make_pass();
+                self.stack.imp[ply as usize + 1] = 0;
+                self.stack.path_hash[ply as usize + 1] = child.hash;
+                self.stack.rep_base[ply as usize + 1] = self.stack.rep_base[ply as usize];
+                let score =
+                    -self.negamax::<BZ>(&child, -beta, -beta + 1, depth - 3, ply + 1, false);
+                if self.stop {
+                    return 0;
+                }
+                if score >= beta {
+                    self.heuristic_used = true;
+                    self.work_add(|w| w.null_cuts += 1);
+                    return if score >= MATE_BOUND { beta } else { score };
+                }
+            }
+        }
+
+        // ProbCut: shallow null-window check at elevated beta scaled by disagreement.
+        if null_allowed
+            && !(BZ && (n_banned > 0 || at_bz_horizon))
+            && ply > 0
+            && depth >= self.knobs[kbi].v[K_PC_D] as u32
+            && beta - alpha == 1
+            && beta.abs() < MATE_BOUND
+        {
+            let (pc_t, pc_k) = (self.knobs[kbi].v[K_PC_T], self.knobs[kbi].v[K_PC_K]);
+            let pc_beta = beta + pc_t + ((node_dis * pc_k) >> 7);
+            if pc_beta < MATE_BOUND && static_eval + 50 >= pc_beta - 2 * pc_t {
+                let score = self.negamax::<BZ>(
+                    b,
+                    pc_beta - 1,
+                    pc_beta,
+                    depth - self.knobs[kbi].v[K_PC_R] as u32,
+                    ply,
+                    false,
+                );
+                if self.stop {
+                    return 0;
+                }
+                let pc_tainted = BZ && self.bz_ply[ply as usize].tainted;
+                if BZ {
+                    self.bz_ply[ply as usize].tainted = false;
+                }
+                if score >= pc_beta && score < MATE_BOUND && !pc_tainted && !at_bz_horizon {
+                    self.heuristic_used = true;
+                    self.work_add(|w| w.probcut_cuts += 1);
+                    return score - (pc_beta - beta);
+                }
+            }
+        }
+
+        if depth == 0 {
+            if BZ
+                && n_banned > 0
+                && !self.has_unbanned_bz_jump(b, cur_v, rbase, ban_start, n_banned, banned_overflow)
+            {
+                self.bz_ply[ply as usize].tainted = true;
+                return -MATE + ply as i32;
+            }
+            self.heuristic_used = true;
+            self.work_add(|w| w.leaves += 1);
+            return static_eval;
+        }
+
+        let mut best = i32::MIN;
+        let mut best_mv: u32 = 0xFFFF;
+        let mut move_idx = 0usize;
+        let mut rep_skipped = false;
+        let mut skip_tt_mv: u32 = 0;
+
+        // Pre-movegen TT move fast path: try to cut off before generating all moves.
+        if tt_mv != 0 {
+            if let Some(m) = crate::ttcodec::decode_move(b, tt_mv as u16) {
+                skip_tt_mv = tt_mv;
+                let mut is_rep = false;
+                let mut c_snap = (0u64, 0u64);
+                if BZ && !m.is_clone() && n_banned > 0 {
+                    c_snap = placement_snap(b, m);
+                    is_rep = self.is_bz_snap_banned(
+                        cur_v,
+                        rbase,
+                        ban_start,
+                        n_banned,
+                        banned_overflow,
+                        c_snap,
+                    );
+                    if is_rep {
+                        rep_skipped = true;
+                        tainted = true;
+                    }
+                }
+                if !is_rep {
+                    let child = b.make(m);
+                    self.nodes += 1;
+                    if !BZ && !m.is_clone() && self.is_classic_rep(ply, child.hash) {
+                        rep_skipped = true;
+                    } else {
+                        self.prefetch_child(child.hash);
+                        self.ec_imp = 1;
+                        self.stack.imp[ply as usize + 1] = 3;
+                        if BZ {
+                            self.push_bz_child(b, m, ply, cur_v, rbase, ban_start, n_banned, c_snap);
+                        } else {
+                            self.push_classic_rep_path(m, child.hash, ply);
+                        }
+                        let score =
+                            -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
+                        if self.stop {
+                            return 0;
+                        }
+                        if BZ && self.bz_ply[ply as usize + 1].tainted {
+                            tainted = true;
+                        }
+                        move_idx = 1;
+                        if score <= alpha {
+                            self.hist_add(b.turn as usize, m, -((depth * depth) as i32));
+                        }
+                        best = score;
+                        best_mv = m.to_u32();
+                        if score > alpha {
+                            alpha = score;
+                            if alpha >= beta {
+                                self.on_cutoff(b, m, depth, ply);
+                                if best > alpha_orig && best_mv != 0xFFFF {
+                                    self.hist_add(
+                                        b.turn as usize,
+                                        m,
+                                        HIST_SCALE * (depth * depth) as i32,
+                                    );
+                                }
+                                if BZ {
+                                    self.bz_ply[ply as usize].tainted = tainted;
+                                }
+                                if !(BZ && tainted) {
+                                    self.finish_node(b, alpha_orig, beta, best, best_mv, depth, ply);
+                                }
+                                self.work_add(|w| w.ttmove_cuts += 1);
+                                return best;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let active_pol = if self.pol_explicit {
+                self.policy
+            } else {
+                self.owned_policy.as_ref()
+            };
+            match (active_pol, self.nnue) {
+                (Some(pol), Some(_)) if depth >= self.pol_min => {
+                    let list = &mut self.stack.lists[ply as usize];
+                    gen_and_score_into::<true, true>(
+                        b,
+                        list,
+                        skip_tt_mv,
+                        ply,
+                        &self.killers,
+                        &self.history,
+                        Some((pol.head(b), {
+                            let k = self.knobs[kbi].v[K_POL];
+                            if k == 100 {
+                                self.pol_w
+                            } else {
+                                self.pol_w * k as f32 / 100.0
+                            }
+                        })),
+                    );
+                }
+                _ => {
+                    let list = &mut self.stack.lists[ply as usize];
+                    gen_and_score_into::<true, false>(
+                        b,
+                        list,
+                        skip_tt_mv,
+                        ply,
+                        &self.killers,
+                        &self.history,
+                        None,
+                    );
+                }
+            }
+            if self.stack.lists[ply as usize].is_empty() && skip_tt_mv == 0 {
+                self.heuristic_used = true;
+                let static_eval = self.leaf_eval(b);
+                self.finish_node(b, alpha_orig, beta, static_eval, 0xFFFF, depth, ply);
+                return static_eval;
+            }
+        }
+
+        let mut sn_parent: Option<crate::smallnet::Acc> = None;
+        let mut lmr_cnt = 0i32;
+        loop {
+            if !at_bz_horizon
+                && best > -MATE_BOUND
+                && alpha < MATE_BOUND
+                && (!BZ || n_banned == 0)
+                && !self.stack.lists[ply as usize].is_empty()
+            {
+                let kn = &self.knobs[kbi].v;
+                if move_idx >= kn[K_LMR_MIN] as usize
+                    && depth as i32 * kn[K_LMR_HALF] / (kn[K_LMR_HALF] + lmr_cnt) <= 0
+                {
+                    self.heuristic_used = true;
+                    break;
+                }
+                if (1..=3).contains(&depth) {
+                    let k = kn[K_LMP + depth as usize - 1];
+                    if k > 0 && move_idx >= k as usize {
+                        self.heuristic_used = true;
+                        break;
+                    }
+                }
+                let fp_d = kn[K_FP_D];
+                if fp_d > 0
+                    && !is_pv
+                    && depth as i32 <= fp_d
+                    && move_idx >= kn[K_FP_MIN] as usize
+                    && static_eval.saturating_add(kn[K_FP_BASE] + depth as i32 * kn[K_FP_MUL]) <= alpha
+                {
+                    self.heuristic_used = true;
+                    self.work_add(|w| w.fp_breaks += 1);
+                    break;
+                }
+            }
+
+            let m = {
+                let list = &mut self.stack.lists[ply as usize];
+                if list.is_empty() {
+                    break;
+                }
+                list.pop_best()
+            };
+
+            let mut c_snap = (0u64, 0u64);
+            if BZ && !m.is_clone() && n_banned > 0 {
+                c_snap = placement_snap(b, m);
+                if self.is_bz_snap_banned(cur_v, rbase, ban_start, n_banned, banned_overflow, c_snap) {
+                    rep_skipped = true;
+                    tainted = true;
+                    continue;
+                }
+            }
+            let child = b.make(m);
+            self.nodes += 1;
+            if !BZ && !m.is_clone() && self.is_classic_rep(ply, child.hash) {
+                rep_skipped = true;
+                self.work_add(|w| w.made_unscored += 1);
+                continue;
+            }
+
+            self.prefetch_child(child.hash);
+            self.ec_imp = (move_idx < 12) as u32;
+            self.stack.imp[ply as usize + 1] = if move_idx == 0 {
+                3
+            } else if move_idx < 12 {
+                2
+            } else {
+                1
+            };
+            if !BZ {
+                self.push_classic_rep_path(m, child.hash, ply);
+            }
+
+            let mut new_depth = depth as i32;
+            if move_idx >= self.knobs[kbi].v[K_LMR_MIN] as usize && !at_bz_horizon {
+                let half = self.knobs[kbi].v[K_LMR_HALF];
+                new_depth = depth as i32 * half / (half + lmr_cnt);
+                lmr_cnt += 1;
+            }
+
+            let mut child_eval = i32::MIN;
+            if move_idx >= self.knobs[kbi].v[K_FUT_MIN] as usize
+                && !at_bz_horizon
+                && new_depth > 0
+                && alpha.abs() < MATE_BOUND
+            {
+                let Some(ce_packed) = self.eval_and_reduce_child(
+                    b,
+                    &child,
+                    kbi,
+                    depth,
+                    &mut new_depth,
+                    alpha,
+                    best,
+                    static_eval,
+                    &mut sn_parent,
+                ) else {
+                    move_idx += 1;
+                    continue;
+                };
+                child_eval = ce_packed;
+            }
+
+            if best <= -MATE_BOUND || alpha >= MATE_BOUND {
+                new_depth = new_depth.max(1);
+            }
+            if new_depth <= 0 {
+                self.heuristic_used = true;
+                if child_eval != i32::MIN {
+                    self.work_add(|w| w.children_pruned += 1);
+                } else {
+                    self.work_add(|w| w.made_unscored += 1);
+                }
+                move_idx += 1;
+                continue;
+            }
+            if BZ {
+                self.push_bz_child(b, m, ply, cur_v, rbase, ban_start, n_banned, c_snap);
+            }
+
+            let mut score;
+            if move_idx == 0 {
+                score = -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
+                if self.stop {
+                    return 0;
+                }
+                if BZ && self.bz_ply[ply as usize + 1].tainted {
+                    tainted = true;
+                }
+            } else {
+                self.stack.pre_eval[ply as usize + 1] = child_eval;
+                score = -self.negamax::<BZ>(
+                    &child,
+                    -alpha - 1,
+                    -alpha,
+                    (new_depth - 1) as u32,
+                    ply + 1,
+                    true,
+                );
+                if self.stop {
+                    return 0;
+                }
+                if BZ && self.bz_ply[ply as usize + 1].tainted {
+                    tainted = true;
+                }
+                if score > alpha {
+                    self.stack.pre_eval[ply as usize + 1] = child_eval;
+                    score = -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
+                    if self.stop {
+                        return 0;
+                    }
+                    if BZ && self.bz_ply[ply as usize + 1].tainted {
+                        tainted = true;
+                    }
+                }
+            }
+
+            move_idx += 1;
+            if score <= alpha {
+                self.hist_add(b.turn as usize, m, -((depth * depth) as i32));
+            }
+            if score > best {
+                best = score;
+                best_mv = m.to_u32();
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        if BZ && !at_bz_horizon && !self.bz_ply[ply as usize + 1].tainted {
+                            tainted = false;
+                            rep_skipped = false;
+                        }
+                        self.on_cutoff(b, m, depth, ply);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if best == i32::MIN {
+            if BZ {
+                self.bz_ply[ply as usize].tainted = true;
+            }
+            return -MATE + ply as i32;
+        }
+        if best > alpha_orig && best_mv != 0xFFFF {
+            self.hist_add(
+                b.turn as usize,
+                Move::from_u32(best_mv),
+                HIST_SCALE * (depth * depth) as i32,
+            );
+        }
+        if BZ {
+            self.bz_ply[ply as usize].tainted = tainted;
+        }
+        if !rep_skipped && !(BZ && tainted) {
+            self.finish_node(b, alpha_orig, beta, best, best_mv, depth, ply);
+        }
+        best
+    }
+
+    /// Evaluate `child` via SmallNet futility pre-filter and/or BigNet (or eval cache), updating
+    /// `new_depth`. Returns `None` if SmallNet pruned the child immediately.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_and_reduce_child(
+        &mut self,
+        b: &Board,
+        child: &Board,
+        kbi: usize,
+        depth: u32,
+        new_depth: &mut i32,
+        alpha: i32,
+        best: i32,
+        static_eval: i32,
+        sn_parent: &mut Option<crate::smallnet::Acc>,
+    ) -> Option<i32> {
+        let mut cached_eval: Option<(i32, i32)> = None;
+        let mut hand_cache: Option<i32> = None;
+        if self.fut_sn && self.nnue.is_some() {
+            cached_eval = self.ec2_get(child).map(unpack_eval_dis);
+            self.work_add(|w| {
+                w.ec_lookups += 1;
+                if cached_eval.is_some() {
+                    w.ec_hits += 1;
+                }
+            });
+            if cached_eval.is_none() {
+                let hand = evaluate(child, None, false);
+                self.work_add(|w| {
+                    w.hand_evals += 1;
+                    w.sn_bounds += 1;
+                });
+                hand_cache = Some(hand);
+                let (bt, ct) = (b.turn as usize, child.turn as usize);
+                let sn = small_net();
+                let pa = sn_parent
+                    .get_or_insert_with(|| sn.parent_acc(b.occ[bt], b.occ[1 - bt]));
+                let lo = sn.child_bound(
+                    pa,
+                    b.occ[bt],
+                    b.occ[1 - bt],
+                    child.occ[ct],
+                    child.occ[1 - ct],
+                    child.empty().count_ones(),
+                    static_eval,
+                    hand,
+                );
+                let sn_d1 = self.knobs[kbi].v[K_SN_D1];
+                let sn_pruned = if *new_depth == 1 && sn_d1 > 0 {
+                    alpha.saturating_add(lo) >= sn_d1 - 100
+                } else {
+                    let sn_bias = self.knobs[kbi].v[K_SN_BIAS];
+                    *new_depth
+                        - (alpha.saturating_add(lo).saturating_add(sn_bias)
+                            / self.knobs[kbi].v[K_FUT_DIV])
+                            .clamp(0, 64)
+                        <= 0
+                };
+                if sn_pruned && best > -MATE_BOUND {
+                    self.heuristic_used = true;
+                    self.work_add(|w| {
+                        w.children_pruned += 1;
+                        w.pruned_sn += 1;
+                    });
+                    return None;
+                }
+            }
+        }
+        let (ce, child_dis) = if let Some(ed) = cached_eval {
+            ed
+        } else if self.fut_sn && self.nnue.is_some() {
+            let (eval, dis) = if let (Some(nn), Some(h)) = (
+                self.nnue,
+                hand_cache.filter(|_| self.tuple.is_none() && !self.tup_native),
+            ) {
+                self.work_add(|w| w.big_evals += 1);
+                if nn.v2 {
+                    nn.eval_with_dis(child, h)
+                } else {
+                    nn.eval_with_dis(child, 0)
+                }
+            } else {
+                self.leaf_eval_raw_with_dis(child)
+            };
+            self.ec2_put(child, pack_eval_dis(eval, dis));
+            (eval, dis)
+        } else {
+            self.leaf_eval_with_dis(child)
+        };
+        let vol_credit = (child_dis * self.knobs[kbi].v[K_FUT_DIS]) >> 7;
+        let shortfall = alpha.saturating_add(ce) - vol_credit;
+        *new_depth -= (shortfall / self.knobs[kbi].v[K_FUT_DIV]).clamp(0, 64);
+        if child_dis > self.knobs[kbi].v[K_FUT_EXT] && *new_depth < depth as i32 {
+            *new_depth += 1;
+        }
+        Some(pack_eval_dis(ce, child_dis))
+    }
+
+    #[inline]
+    fn hist_add(&mut self, stm: usize, m: Move, add: i32) {
+        let (f, t) = order::hist_key(m);
+        let e = &mut self.history[stm][f][t];
+        *e = (*e + add).clamp(-HIST_MAX, HIST_MAX);
+        if e.abs() >= HIST_MAX {
+            for row in self.history[stm].iter_mut() {
+                for h in row.iter_mut() {
+                    *h = *h * 4 / 5;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn on_cutoff(&mut self, _b: &Board, m: Move, _depth: u32, ply: u32) {
+        let packed = kill_key(m);
+        let k = &mut self.killers[ply as usize];
+        if k.0 != packed {
+            k.1 = k.0;
+            k.0 = packed;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_node(
+        &mut self,
+        b: &Board,
+        alpha_orig: i32,
+        beta: i32,
+        best: i32,
+        best_mv: u32,
+        depth: u32,
+        ply: u32,
+    ) {
+        if self.stop {
+            return;
+        }
+        let flag = if best <= alpha_orig {
+            FLAG_UPPER
+        } else if best >= beta {
+            FLAG_LOWER
+        } else {
+            FLAG_EXACT
+        };
+        self.tt.store_e(
+            b.hash,
+            best_mv,
+            score_to_tt(best, ply),
+            depth as u8,
+            flag,
+            b.empty().count_ones() as u8,
+            self.stack.imp[ply as usize],
+        );
+    }
+}

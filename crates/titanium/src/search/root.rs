@@ -1,0 +1,378 @@
+//! Root iterative-deepening search, Botzone rule setup, PV reconstruction, and entrypoints.
+
+use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, BzPly};
+use super::knobs::fut_sn_on;
+use super::order::gen_and_score_into;
+use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
+use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
+use crate::board::{Board, Move};
+
+impl Searcher<'_> {
+    /// Principal variation reconstructed via read-only TT probes up to `max` plies.
+    pub fn pv(&self, b: &Board, first: Option<Move>, max: usize) -> Vec<Move> {
+        let cap = max.min(16);
+        let mut out = Vec::with_capacity(cap);
+        let mut seen = [0u64; 16];
+        let mut cur = *b;
+        let mut m = first;
+        while let Some(mv) = m {
+            if out.len() >= cap || seen[..out.len()].contains(&cur.hash) || cur.bz_over() {
+                break;
+            }
+            if out.is_empty() && !cur.legal_moves().contains(&mv) {
+                break;
+            }
+            seen[out.len()] = cur.hash;
+            cur = cur.make(mv);
+            out.push(mv);
+            if out.len() >= cap || cur.bz_over() {
+                break;
+            }
+            let code = self.tt.peek_move(cur.hash, cur.empty().count_ones() as u8);
+            m = crate::ttcodec::decode_move(&cur, code);
+        }
+        out
+    }
+
+    #[inline]
+    fn pv_head4(&self, b: &Board, first: Move) -> ([Move; 4], u8) {
+        let mut out = [Move::PASS; 4];
+        let mut seen = [0u64; 4];
+        let mut cur = *b;
+        let mut m = Some(first);
+        let mut len = 0usize;
+        while let Some(mv) = m {
+            if len >= 4 || seen[..len].contains(&cur.hash) || cur.bz_over() {
+                break;
+            }
+            seen[len] = cur.hash;
+            out[len] = mv;
+            len += 1;
+            if len >= 4 {
+                break;
+            }
+            cur = cur.make(mv);
+            if cur.bz_over() {
+                break;
+            }
+            let code = self.tt.peek_move(cur.hash, cur.empty().count_ones() as u8);
+            m = crate::ttcodec::decode_move(&cur, code);
+        }
+        (out, len as u8)
+    }
+
+    pub fn search(&mut self, b: &Board, limits: &SearchLimits) -> SearchResult {
+        self.search_gen::<false>(b, limits, &[], &[], false)
+    }
+
+    pub fn search_bz(&mut self, b: &Board, limits: &SearchLimits) -> SearchResult {
+        self.search_gen::<true>(b, limits, &[], &[], false)
+    }
+
+    pub fn search_excluding(
+        &mut self,
+        b: &Board,
+        limits: &SearchLimits,
+        banned_root: &[Move],
+    ) -> SearchResult {
+        self.search_gen::<false>(b, limits, banned_root, &[], false)
+    }
+
+    pub fn search_bz_excluding(
+        &mut self,
+        b: &Board,
+        limits: &SearchLimits,
+        banned_root: &[Move],
+    ) -> SearchResult {
+        self.search_gen::<true>(b, limits, banned_root, &[], false)
+    }
+
+    pub fn search_bz_game(
+        &mut self,
+        b: &Board,
+        limits: &SearchLimits,
+        banned_root: &[Move],
+        snaps: &[(u64, u64)],
+        respect_401: bool,
+    ) -> SearchResult {
+        self.search_gen::<true>(b, limits, banned_root, snaps, respect_401)
+    }
+
+    fn search_gen<const BZ: bool>(
+        &mut self,
+        b: &Board,
+        limits: &SearchLimits,
+        banned_root: &[Move],
+        snaps: &[(u64, u64)],
+        respect_401: bool,
+    ) -> SearchResult {
+        self.start_ms = (self.time_src)();
+        if !self.pol_explicit {
+            if let Some(pol) = self.owned_policy.as_mut() {
+                pol.advance_root(b.empty().count_ones() as usize, 4);
+            }
+        }
+        self.nodes = 0;
+        self.entered = 0;
+        self.work.set(WorkStats::default());
+        self.poll_mask = 63;
+        self.stop = false;
+        self.stop_reason = StopReason::Completed;
+        self.node_limit = limits.max_nodes;
+        self.fut_sn = fut_sn_on();
+        self.tt.root_empties = b.empty().count_ones() as u8;
+        let safety_margin_ms = self.safety_ms;
+        self.deadline_ms = limits
+            .time
+            .map(|t| self.start_ms + (t.as_secs_f64() * 1000.0 - safety_margin_ms).max(1.0));
+
+        if BZ {
+            let game_ply = snaps.len().saturating_sub(1);
+            self.bz_start_ply = game_ply as u32;
+            self.bz_max_plies = if respect_401 {
+                401usize.saturating_sub(game_ply) as u32
+            } else {
+                u32::MAX
+            };
+            let root_stones = (b.occ[0] | b.occ[1]).count_ones();
+            let tail_start = snaps
+                .iter()
+                .position(|&(x, y)| (x | y).count_ones() == root_stones)
+                .unwrap_or(snaps.len());
+            let tail = &snaps[tail_start..];
+            self.bz_snaps.clear();
+            if tail.is_empty() {
+                self.bz_snaps.push((b.occ[0], b.occ[1]));
+            } else {
+                self.bz_snaps.extend_from_slice(tail);
+            }
+            let base_len = self.bz_snaps.len();
+            self.bz_base_offset = base_len - 1;
+            self.bz_snaps.resize(base_len + MAX_PLY + 2, (0, 0));
+            self.bz_banned.clear();
+            self.bz_ply[0] = BzPly::default();
+        }
+
+        let mut result = SearchResult::default();
+        if BZ {
+            let (over, hm0, hm1) = b.bz_status();
+            if over || self.bz_max_plies == 0 {
+                result.score = bz_terminal_score_counts(b, hm0, hm1, 0);
+                result.elapsed = self.elapsed();
+                result.nodes = self.nodes;
+                result.stopped_by = Some(StopReason::Completed);
+                return result;
+            }
+        }
+        self.tt.step_age();
+        for side in self.history.iter_mut() {
+            for row in side.iter_mut() {
+                for h in row.iter_mut() {
+                    *h = (*h * 3) / 4;
+                }
+            }
+        }
+        let root_tt = self.tt.probe_e(b.hash, b.empty().count_ones() as u8);
+        let tt_mv = root_tt.map(|e| e.mv).unwrap_or(0);
+        {
+            let (kill, hist) = (&self.killers, &self.history);
+            let root = &mut self.stack.lists[0];
+            gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None);
+        }
+        let n_root = self.stack.lists[0].len();
+        if n_root == 0 {
+            if BZ {
+                result.score = bz_terminal_score(b, 0);
+            } else if !b.game_over() {
+                result.score = -self.negamax::<BZ>(&b.make_pass(), -INF, INF, 1, 1, true);
+            }
+            result.elapsed = self.elapsed();
+            result.nodes = self.nodes;
+            return result;
+        }
+        let mut root_moves = [Move::PASS; 256];
+        let mut root_banned_snaps = [(0u64, 0u64); 32];
+        let mut n_root_banned = 0usize;
+        let mut root_banned_overflow = false;
+        if BZ && self.bz_start_ply >= 3 && self.bz_base_offset >= 2 {
+            let last = self.bz_snaps[self.bz_base_offset];
+            for i in 0..=(self.bz_base_offset - 2) {
+                if self.bz_snaps[i] == last {
+                    let ban = self.bz_snaps[i + 1];
+                    if !root_banned_snaps[..n_root_banned].contains(&ban) {
+                        if n_root_banned < root_banned_snaps.len() {
+                            root_banned_snaps[n_root_banned] = ban;
+                            n_root_banned += 1;
+                        } else {
+                            root_banned_overflow = true;
+                        }
+                    }
+                }
+            }
+        }
+        let n_root = {
+            let root = &mut self.stack.lists[0];
+            let mut all_moves = [Move::PASS; 256];
+            let mut kept = 0usize;
+            for slot in all_moves.iter_mut().take(n_root) {
+                let m = root.pop_best();
+                *slot = m;
+                let mut is_banned = banned_root.contains(&m);
+                if BZ && !is_banned && !m.is_clone() && n_root_banned > 0 {
+                    let c = placement_snap(b, m);
+                    is_banned = root_banned_snaps[..n_root_banned].contains(&c)
+                        || (root_banned_overflow && {
+                            let last = self.bz_snaps[self.bz_base_offset];
+                            self.bz_snaps[0..=self.bz_base_offset - 1]
+                                .windows(2)
+                                .any(|w| w[0] == last && w[1] == c)
+                        });
+                }
+                if !is_banned {
+                    root_moves[kept] = m;
+                    kept += 1;
+                }
+            }
+            if kept > 0 {
+                kept
+            } else {
+                root_moves[..n_root].copy_from_slice(&all_moves[..n_root]);
+                n_root
+            }
+        };
+        let tt_legal_mv = if tt_mv != 0 {
+            (0..n_root)
+                .find(|&i| crate::ttcodec::move_code(root_moves[i]) as u32 == tt_mv)
+                .map(|i| root_moves[i])
+        } else {
+            None
+        };
+        result.best = tt_legal_mv.or(Some(root_moves[0]));
+        if let Some(m) = result.best {
+            self.publish_best(m);
+        }
+        if let Some(entry) = root_tt {
+            if entry.score.abs() < MATE_BOUND && (!BZ || (!respect_401 && snaps.is_empty())) {
+                result.score = entry.score;
+            }
+        }
+
+        let mut has_completed_iter = false;
+        result.iters = Vec::with_capacity(24);
+
+        for depth in 1..=limits.max_depth.max(1) {
+            self.heuristic_used = false;
+            let mut alpha = -INF;
+            let mut best_this = None;
+            let mut best_score = i32::MIN;
+            let mut rfh: u8 = 0;
+            self.stack.path_hash[0] = b.hash;
+            self.stack.rep_base[0] = 0;
+            if BZ {
+                self.bz_banned.clear();
+                self.bz_ply[0] = BzPly::default();
+            }
+            for i in 0..n_root {
+                let m = root_moves[i];
+                let child = b.make(m);
+                self.nodes += 1;
+                self.stack.imp[1] = 3;
+                self.stack.path_hash[1] = child.hash;
+                self.stack.rep_base[1] = if m.is_clone() { 1 } else { 0 };
+                if BZ {
+                    self.bz_snaps[self.bz_base_offset + 1] = placement_snap(b, m);
+                    self.bz_ply[1] = BzPly {
+                        rep_base: if m.is_clone() {
+                            (self.bz_base_offset + 1) as u32
+                        } else {
+                            0
+                        },
+                        ban_start: 0,
+                        tainted: false,
+                    };
+                }
+                let score =
+                    -self.negamax::<BZ>(&child, -INF, -alpha, u32::from(depth - 1), 1, true);
+                if self.stop {
+                    break;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_this = Some(m);
+                    if score > alpha {
+                        alpha = score;
+                        if i > 0 {
+                            rfh = rfh.saturating_add(1);
+                        }
+                    }
+                    if !(has_completed_iter && result.score >= MATE_BOUND && best_score < result.score)
+                    {
+                        self.publish_best(m);
+                    }
+                }
+            }
+            if let Some(m) = best_this {
+                let forgotten_mate = has_completed_iter
+                    && result.score >= MATE_BOUND
+                    && best_score < result.score;
+                let adopt = !forgotten_mate;
+                if adopt {
+                    result.best = Some(m);
+                    self.publish_best(m);
+                    if best_score != i32::MIN {
+                        result.score = best_score;
+                    }
+                    result.depth = u32::from(depth);
+                }
+                if !self.stop || adopt {
+                    let snap_score = if adopt { best_score } else { result.score };
+                    let head_mv = if adopt { m } else { result.best.unwrap_or(m) };
+                    let (pv, pv_len) = self.pv_head4(b, head_mv);
+                    result.iters.push(IterSnap {
+                        depth,
+                        score: snap_score,
+                        nodes: self.nodes,
+                        ms: self.elapsed_ms().max(0.0) as u32,
+                        rfh,
+                        mirage: forgotten_mate,
+                        pv,
+                        pv_len,
+                    });
+                }
+                if !self.stop {
+                    has_completed_iter = true;
+                    if !forgotten_mate {
+                        if let Some(pos) = (0..n_root).find(|&i| root_moves[i] == m) {
+                            root_moves[pos] = root_moves[0];
+                            root_moves[0] = m;
+                        }
+                    }
+                }
+            }
+            if self.stop {
+                break;
+            }
+            if (best_score >= MATE_BOUND && u32::from(depth) >= (MATE - best_score) as u32)
+                || !self.heuristic_used
+            {
+                self.stop_reason = StopReason::Completed;
+                break;
+            }
+        }
+
+        if self.stop {
+            result.stopped_by = Some(self.stop_reason);
+        } else if result.depth >= u32::from(limits.max_depth) {
+            result.stopped_by = Some(StopReason::Completed);
+        } else {
+            result.stopped_by = Some(self.stop_reason);
+        }
+        result.nodes = self.nodes;
+        result.elapsed = self.elapsed();
+        result
+    }
+}
+
+pub fn best_move(b: &Board, limits: &SearchLimits) -> SearchResult {
+    Searcher::with_main_network().search(b, limits)
+}
