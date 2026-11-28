@@ -7,6 +7,7 @@
 mod bz;
 mod eval;
 mod knobs;
+mod lmr;
 mod negamax;
 mod order;
 mod root;
@@ -93,6 +94,7 @@ pub struct Searcher<'a> {
     killers: Box<[(u32, u32); MAX_PLY]>,
     history: Box<History>,
     cont_hist: Box<[[i16; 49]; 49]>,
+    stat_hist: Box<[[[i16; 49]; 49]; 2]>,
     tuple: Option<&'a TupleTable>,
     nnue: Option<&'a Nnue>,
     policy: Option<&'a crate::policy::Policy>,
@@ -162,6 +164,7 @@ impl<'a> Searcher<'a> {
             killers: Box::new([(0, 0); MAX_PLY]),
             history: Box::new([[[0; 49]; 49]; 2]),
             cont_hist: vec![[0i16; 49]; 49].into_boxed_slice().try_into().unwrap(),
+            stat_hist: vec![[[0i16; 49]; 49]; 2].into_boxed_slice().try_into().unwrap(),
             tuple: None,
             nnue: None,
             policy: None,
@@ -317,6 +320,7 @@ impl<'a> Searcher<'a> {
         *self.killers = [(0, 0); MAX_PLY];
         *self.history = [[[0; 49]; 49]; 2];
         *self.cont_hist = [[0i16; 49]; 49];
+        *self.stat_hist = [[[0i16; 49]; 49]; 2];
     }
 
     #[inline]

@@ -1021,3 +1021,76 @@ fn exp_search_fixes_v2_default_parity_and_smoke() {
     let re = s_on.search_bz(&end40, &no_time(40));
     assert!(re.best.is_some());
 }
+
+#[test]
+fn smart_lmr_default_parity_and_smoke() {
+    let b = Board::start();
+    let mut s_def = Searcher::with_tt_bits(16);
+    let mut s_zero = Searcher::with_tt_bits(16);
+    assert_eq!(
+        parse_knobs("slmr=0,slmr_base=0,slmr_div=220,slmr_pol=0,slmr_hist=0,slmr_pv=0,slmr_imp=0,slmr_dis=0")
+            .unwrap(),
+        [KNOB_DEFAULT; KNOB_BUCKETS]
+    );
+    for kb in &mut s_zero.knobs {
+        assert_eq!(kb.v[K_SLMR], 0);
+        kb.v[K_SLMR] = 0;
+    }
+
+    let lim5 = no_time(5);
+    let rc1 = s_def.search(&b, &lim5);
+    let rc2 = s_zero.search(&b, &lim5);
+    assert_eq!((rc1.nodes, rc1.score, rc1.best), (rc2.nodes, rc2.score, rc2.best));
+    s_def.reset_for_new_game();
+    s_zero.reset_for_new_game();
+    let rb1 = s_def.search_bz(&b, &lim5);
+    let rb2 = s_zero.search_bz(&b, &lim5);
+    assert_eq!((rb1.nodes, rb1.score, rb1.best), (rb2.nodes, rb2.score, rb2.best));
+
+    // Monotonicity checks on smart_reduction.
+    let base_p = super::lmr::SmartLmrParams {
+        mode: 1,
+        base: 16,
+        div: 240,
+        half: 47,
+        pol: 28,
+        hist: 64,
+        pv: 64,
+        imp: 32,
+        dis: 24,
+    };
+    let r_low_gap = super::lmr::smart_reduction(base_p, 8, 6, 0, 0, false, false, 100, false);
+    let r_hi_gap = super::lmr::smart_reduction(base_p, 8, 6, 192, 0, false, false, 100, false);
+    assert!(r_hi_gap >= r_low_gap, "higher policy gap should reduce >= low gap");
+    let r_pos_h = super::lmr::smart_reduction(base_p, 8, 6, 64, 8192, false, false, 100, false);
+    let r_neg_h = super::lmr::smart_reduction(base_p, 8, 6, 64, -8192, false, false, 100, false);
+    assert!(r_pos_h <= r_neg_h, "good history should reduce <= bad history");
+    let r_pv = super::lmr::smart_reduction(base_p, 8, 6, 64, 0, true, false, 100, false);
+    let r_npv = super::lmr::smart_reduction(base_p, 8, 6, 64, 0, false, false, 100, false);
+    assert!(r_pv <= r_npv);
+    let r_kill = super::lmr::smart_reduction(base_p, 8, 6, 64, 0, false, false, 100, true);
+    assert!(r_kill <= r_npv);
+
+    let nn = crate::nnue::Nnue::bundled();
+    let mut s_on = Searcher::with_tt_bits_unconfigured(16);
+    s_on.set_nnue(Some(&nn));
+    let lim8 = no_time(8);
+    let end40 = Board::from_ataxx_fen("xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/oooo3 x 0 1").unwrap();
+    for spec in [
+        "slmr=1,slmr_base=24,slmr_div=220,slmr_pv=64,slmr_imp=32",
+        "slmr=1,slmr_base=16,slmr_div=240,slmr_pol=28,slmr_hist=64,slmr_pv=64,slmr_imp=32,slmr_dis=24",
+        "slmr=1,slmr_base=28,slmr_div=190,slmr_pol=36,slmr_hist=80,slmr_pv=64,slmr_imp=48,slmr_dis=24",
+        "slmr=2,slmr_base=0,slmr_pol=28,slmr_hist=64,slmr_pv=64,slmr_imp=32,slmr_dis=24",
+    ] {
+        s_on.knobs = parse_knobs(spec).unwrap();
+        s_on.reset_for_new_game();
+        let rc = s_on.search(&b, &lim8);
+        assert!(rc.best.is_some() && rc.depth == 8 && b.legal_moves().contains(&rc.best.unwrap()), "classic failed on {spec}");
+        s_on.reset_for_new_game();
+        let rb = s_on.search_bz(&b, &lim8);
+        assert!(rb.best.is_some() && rb.depth == 8 && b.legal_moves().contains(&rb.best.unwrap()), "bz failed on {spec}");
+        s_on.reset_for_new_game();
+        let re = s_on.search_bz(&end40, &no_time(40));
+        assert!(re.best.is_some(), "end40 bz failed on {spec}");
+    }
+}

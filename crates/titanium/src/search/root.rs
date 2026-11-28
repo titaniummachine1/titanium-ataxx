@@ -3,7 +3,7 @@
 use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, BzPly};
 use super::knobs::{
     fut_sn_on, knob_bucket, K_ASP_W, K_LMR_HALF, K_LMR_MIN, K_POL, K_ROOT_LMR, K_ROOT_POL,
-    K_ROOT_PVS, K_ROOT_TT,
+    K_ROOT_PVS, K_ROOT_TT, K_SLMR_HIST,
 };
 use super::order::gen_and_score_into;
 use super::tt::{score_to_tt, FLAG_EXACT};
@@ -179,6 +179,15 @@ impl Searcher<'_> {
         for row in self.cont_hist.iter_mut() {
             for h in row.iter_mut() {
                 *h = ((*h as i32 * 3) / 4) as i16;
+            }
+        }
+        if self.knobs.iter().any(|k| k.v[K_SLMR_HIST] > 0) {
+            for side in self.stat_hist.iter_mut() {
+                for row in side.iter_mut() {
+                    for h in row.iter_mut() {
+                        *h = ((*h as i32 * 7) / 8) as i16;
+                    }
+                }
             }
         }
         let root_kbi = knob_bucket(b.empty().count_ones());

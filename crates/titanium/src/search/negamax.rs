@@ -5,10 +5,12 @@ use super::eval::evaluate;
 use super::knobs::{
     knob_bucket, K_CONT_HIST, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
     K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_LMR, K_IMP_RFP, K_LMP, K_LMR_HALF, K_LMR_HIST, K_LMR_MIN,
-    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SN_BIAS,
-    K_SN_D1,
+    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SLMR,
+    K_SLMR_BASE, K_SLMR_DIS, K_SLMR_DIV, K_SLMR_HIST, K_SLMR_IMP, K_SLMR_POL, K_SLMR_PV,
+    K_SN_BIAS, K_SN_D1,
 };
-use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE};
+use super::lmr::{smart_reduction, update_stat_hist, SmartLmrParams};
+use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE, ORD_KILLER};
 use super::tt::{
     pack_eval_dis, score_from_tt, score_to_tt, unpack_eval_dis, FLAG_EXACT, FLAG_LOWER,
     FLAG_UPPER,
@@ -145,6 +147,8 @@ impl Searcher<'_> {
         self.stack.static_evals[ply as usize] = static_eval;
         let prev_to = self.stack.prev_to[ply as usize];
         let cont_w = self.knobs[kbi].v[K_CONT_HIST];
+        let slmr_mode = self.knobs[kbi].v[K_SLMR];
+        let slmr_hist_w = self.knobs[kbi].v[K_SLMR_HIST];
 
         // Reverse futility pruning (fail-low): standing pat + margin still below alpha.
         if excluded == 0
@@ -252,6 +256,8 @@ impl Searcher<'_> {
         let mut move_idx = 0usize;
         let mut rep_skipped = false;
         let mut skip_tt_mv: u32 = excluded;
+        let mut tried_moves = [Move::PASS; 64];
+        let mut n_tried = 0usize;
 
         // Pre-movegen TT move fast path: try to cut off before generating all moves.
         if tt_mv != 0 {
@@ -343,6 +349,10 @@ impl Searcher<'_> {
                             if cont_w > 0 {
                                 self.cont_hist_add(prev_to, m.to, -((depth * depth) as i32));
                             }
+                            if slmr_mode > 0 && slmr_hist_w > 0 {
+                                tried_moves[0] = m;
+                                n_tried = 1;
+                            }
                         }
                         best = score;
                         best_mv = m.to_u32();
@@ -350,6 +360,10 @@ impl Searcher<'_> {
                             alpha = score;
                             if alpha >= beta {
                                 self.on_cutoff(b, m, depth, ply);
+                                if slmr_mode > 0 && slmr_hist_w > 0 {
+                                    let bonus = ((depth * depth) as i32 * 16).min(1536);
+                                    update_stat_hist(&mut self.stat_hist, b.turn as usize, m, bonus);
+                                }
                                 if best > alpha_orig && best_mv != 0xFFFF {
                                     self.hist_add(
                                         b.turn as usize,
@@ -379,7 +393,7 @@ impl Searcher<'_> {
             }
         }
 
-        {
+        let pol_w_eff = {
             let active_pol = if self.pol_explicit {
                 self.policy
             } else {
@@ -390,8 +404,14 @@ impl Searcher<'_> {
             } else {
                 None
             };
-            match (active_pol, self.nnue) {
+            let pw = match (active_pol, self.nnue) {
                 (Some(pol), Some(_)) if depth >= self.pol_min => {
+                    let k = self.knobs[kbi].v[K_POL];
+                    let w = if k == 100 {
+                        self.pol_w
+                    } else {
+                        self.pol_w * k as f32 / 100.0
+                    };
                     let list = &mut self.stack.lists[ply as usize];
                     gen_and_score_into::<true, true>(
                         b,
@@ -401,15 +421,9 @@ impl Searcher<'_> {
                         &self.killers,
                         &self.history,
                         cont_arg,
-                        Some((pol.head(b), {
-                            let k = self.knobs[kbi].v[K_POL];
-                            if k == 100 {
-                                self.pol_w
-                            } else {
-                                self.pol_w * k as f32 / 100.0
-                            }
-                        })),
+                        Some((pol.head(b), w)),
                     );
+                    w as i32
                 }
                 _ => {
                     let list = &mut self.stack.lists[ply as usize];
@@ -423,18 +437,22 @@ impl Searcher<'_> {
                         cont_arg,
                         None,
                     );
+                    0
                 }
-            }
+            };
             if self.stack.lists[ply as usize].is_empty() && skip_tt_mv == 0 {
                 self.heuristic_used = true;
                 let static_eval = self.leaf_eval(b);
                 self.finish_node(b, alpha_orig, beta, static_eval, 0xFFFF, depth, ply);
                 return static_eval;
             }
-        }
+            pw
+        };
 
         let mut sn_parent: Option<crate::smallnet::Acc> = None;
         let mut lmr_cnt = 0i32;
+        let mut max_raw_ord = i32::MIN;
+        let (k1, k2) = self.killers[ply as usize];
         loop {
             if !at_bz_horizon
                 && best > -MATE_BOUND
@@ -443,14 +461,19 @@ impl Searcher<'_> {
                 && !self.stack.lists[ply as usize].is_empty()
             {
                 let kn = &self.knobs[kbi].v;
-                let lmr_dec = if declining { kn[K_IMP_LMR] } else { 0 };
-                let lmr_keep = if is_pv && kn[K_LMR_PV] > 0 { 1 } else { 0 }
-                    + if kn[K_LMR_HIST] > 0 { 2 } else { 0 };
-                if move_idx >= kn[K_LMR_MIN] as usize
-                    && depth as i32 * kn[K_LMR_HALF] / (kn[K_LMR_HALF] + lmr_cnt + lmr_dec)
-                        + lmr_keep
-                        <= 0
-                {
+                if slmr_mode == 0 {
+                    let lmr_dec = if declining { kn[K_IMP_LMR] } else { 0 };
+                    let lmr_keep = if is_pv && kn[K_LMR_PV] > 0 { 1 } else { 0 }
+                        + if kn[K_LMR_HIST] > 0 { 2 } else { 0 };
+                    if move_idx >= kn[K_LMR_MIN] as usize
+                        && depth as i32 * kn[K_LMR_HALF] / (kn[K_LMR_HALF] + lmr_cnt + lmr_dec)
+                            + lmr_keep
+                            <= 0
+                    {
+                        self.heuristic_used = true;
+                        break;
+                    }
+                } else if depth == 1 && move_idx > kn[K_LMR_MIN] as usize {
                     self.heuristic_used = true;
                     break;
                 }
@@ -474,12 +497,12 @@ impl Searcher<'_> {
                 }
             }
 
-            let m = {
+            let (m, mv_score) = {
                 let list = &mut self.stack.lists[ply as usize];
                 if list.is_empty() {
                     break;
                 }
-                list.pop_best()
+                list.pop_best_scored()
             };
 
             let mut c_snap = (0u64, 0u64);
@@ -513,29 +536,78 @@ impl Searcher<'_> {
                 self.push_classic_rep_path(m, child.hash, ply);
             }
 
+            let mut is_killer = false;
+            let mut raw_ord = 0i32;
+            if slmr_mode > 0 {
+                let kk = kill_key(m);
+                is_killer = kk == k1 || kk == k2;
+                raw_ord = mv_score - if is_killer { ORD_KILLER } else { 0 };
+                if max_raw_ord == i32::MIN || raw_ord > max_raw_ord {
+                    max_raw_ord = raw_ord;
+                }
+            }
+
             let mut new_depth = depth as i32;
-            if move_idx >= self.knobs[kbi].v[K_LMR_MIN] as usize && !at_bz_horizon {
-                let half = self.knobs[kbi].v[K_LMR_HALF];
-                let lmr_dec = if declining {
-                    self.knobs[kbi].v[K_IMP_LMR]
+            if slmr_mode == 0 {
+                if move_idx >= self.knobs[kbi].v[K_LMR_MIN] as usize && !at_bz_horizon {
+                    let half = self.knobs[kbi].v[K_LMR_HALF];
+                    let lmr_dec = if declining {
+                        self.knobs[kbi].v[K_IMP_LMR]
+                    } else {
+                        0
+                    };
+                    new_depth = depth as i32 * half / (half + lmr_cnt + lmr_dec);
+                    lmr_cnt += 1;
+                    if is_pv && self.knobs[kbi].v[K_LMR_PV] > 0 {
+                        new_depth = (new_depth + 1).min(depth as i32);
+                    }
+                    let lmr_hist_div = self.knobs[kbi].v[K_LMR_HIST];
+                    if lmr_hist_div > 0 {
+                        let (hf, ht) = order::hist_key(m);
+                        let mut h = self.history[b.turn as usize][hf][ht];
+                        if cont_w > 0 && prev_to < 49 {
+                            h += self.cont_hist[prev_to as usize][ht] as i32 * cont_w;
+                        }
+                        let adj = (h / (lmr_hist_div * 64)).clamp(-2, 2);
+                        new_depth = (new_depth + adj).clamp(0, depth as i32);
+                    }
+                }
+            } else if depth >= 2 && move_idx >= 1 && !at_bz_horizon {
+                let kn = &self.knobs[kbi].v;
+                let logit_gap_64 = if pol_w_eff > 0 {
+                    (((max_raw_ord - raw_ord).max(0) as i64 * 64) / pol_w_eff as i64).min(512)
+                        as i32
                 } else {
                     0
                 };
-                new_depth = depth as i32 * half / (half + lmr_cnt + lmr_dec);
-                lmr_cnt += 1;
-                if is_pv && self.knobs[kbi].v[K_LMR_PV] > 0 {
-                    new_depth = (new_depth + 1).min(depth as i32);
-                }
-                let lmr_hist_div = self.knobs[kbi].v[K_LMR_HIST];
-                if lmr_hist_div > 0 {
+                let stat_h = if slmr_hist_w > 0 {
                     let (hf, ht) = order::hist_key(m);
-                    let mut h = self.history[b.turn as usize][hf][ht];
-                    if cont_w > 0 && prev_to < 49 {
-                        h += self.cont_hist[prev_to as usize][ht] as i32 * cont_w;
-                    }
-                    let adj = (h / (lmr_hist_div * 64)).clamp(-2, 2);
-                    new_depth = (new_depth + adj).clamp(0, depth as i32);
-                }
+                    self.stat_hist[b.turn as usize][hf][ht]
+                } else {
+                    0
+                };
+                let r = smart_reduction(
+                    SmartLmrParams {
+                        mode: slmr_mode,
+                        base: kn[K_SLMR_BASE],
+                        div: kn[K_SLMR_DIV],
+                        half: kn[K_LMR_HALF],
+                        pol: kn[K_SLMR_POL],
+                        hist: slmr_hist_w,
+                        pv: kn[K_SLMR_PV],
+                        imp: kn[K_SLMR_IMP],
+                        dis: kn[K_SLMR_DIS],
+                    },
+                    depth,
+                    move_idx,
+                    logit_gap_64,
+                    stat_h,
+                    is_pv,
+                    declining,
+                    node_dis,
+                    is_killer,
+                );
+                new_depth = (depth as i32 - r).clamp(1, depth as i32);
             }
 
             let mut child_eval = i32::MIN;
@@ -633,9 +705,20 @@ impl Searcher<'_> {
                             rep_skipped = false;
                         }
                         self.on_cutoff(b, m, depth, ply);
+                        if slmr_mode > 0 && slmr_hist_w > 0 {
+                            let bonus = ((depth * depth) as i32 * 16).min(1536);
+                            update_stat_hist(&mut self.stat_hist, b.turn as usize, m, bonus);
+                            for &tm in &tried_moves[..n_tried] {
+                                update_stat_hist(&mut self.stat_hist, b.turn as usize, tm, -bonus);
+                            }
+                        }
                         break;
                     }
                 }
+            }
+            if slmr_mode > 0 && slmr_hist_w > 0 && n_tried < tried_moves.len() {
+                tried_moves[n_tried] = m;
+                n_tried += 1;
             }
         }
 
