@@ -1,7 +1,7 @@
 //! Root iterative-deepening search, Botzone rule setup, PV reconstruction, and entrypoints.
 
 use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, BzPly};
-use super::knobs::fut_sn_on;
+use super::knobs::{fut_sn_on, knob_bucket, K_ASP_W, K_ROOT_PVS};
 use super::order::gen_and_score_into;
 use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
@@ -172,12 +172,17 @@ impl Searcher<'_> {
                 }
             }
         }
+        for row in self.cont_hist.iter_mut() {
+            for h in row.iter_mut() {
+                *h = ((*h as i32 * 3) / 4) as i16;
+            }
+        }
         let root_tt = self.tt.probe_e(b.hash, b.empty().count_ones() as u8);
         let tt_mv = root_tt.map(|e| e.mv).unwrap_or(0);
         {
             let (kill, hist) = (&self.killers, &self.history);
             let root = &mut self.stack.lists[0];
-            gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None);
+            gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None, None);
         }
         let n_root = self.stack.lists[0].len();
         if n_root == 0 {
@@ -259,57 +264,154 @@ impl Searcher<'_> {
 
         let mut has_completed_iter = false;
         result.iters = Vec::with_capacity(24);
+        let root_kbi = knob_bucket(b.empty().count_ones());
+        let asp_w = self.knobs[root_kbi].v[K_ASP_W];
+        let root_pvs = self.knobs[root_kbi].v[K_ROOT_PVS] > 0;
+        self.stack.static_evals[0] = i32::MIN;
+        self.stack.prev_to[0] = 255;
 
         for depth in 1..=limits.max_depth.max(1) {
             self.heuristic_used = false;
-            let mut alpha = -INF;
+            let use_asp =
+                asp_w > 0 && has_completed_iter && depth >= 4 && result.score.abs() < MATE_BOUND;
+            let mut delta = asp_w.max(1);
+            let mut asp_alpha = if use_asp {
+                (result.score - delta).max(-INF)
+            } else {
+                -INF
+            };
+            let mut asp_beta = if use_asp {
+                (result.score + delta).min(INF)
+            } else {
+                INF
+            };
             let mut best_this = None;
             let mut best_score = i32::MIN;
-            let mut rfh: u8 = 0;
+            let mut fh_fallback: Option<(Move, i32)> = None;
+            let rfh: u8;
             self.stack.path_hash[0] = b.hash;
             self.stack.rep_base[0] = 0;
-            if BZ {
-                self.bz_banned.clear();
-                self.bz_ply[0] = BzPly::default();
-            }
-            for i in 0..n_root {
-                let m = root_moves[i];
-                let child = b.make(m);
-                self.nodes += 1;
-                self.stack.imp[1] = 3;
-                self.stack.path_hash[1] = child.hash;
-                self.stack.rep_base[1] = if m.is_clone() { 1 } else { 0 };
+            loop {
                 if BZ {
-                    self.bz_snaps[self.bz_base_offset + 1] = placement_snap(b, m);
-                    self.bz_ply[1] = BzPly {
-                        rep_base: if m.is_clone() {
-                            (self.bz_base_offset + 1) as u32
-                        } else {
-                            0
-                        },
-                        ban_start: 0,
-                        tainted: false,
-                    };
+                    self.bz_banned.clear();
+                    self.bz_ply[0] = BzPly::default();
                 }
-                let score =
-                    -self.negamax::<BZ>(&child, -INF, -alpha, u32::from(depth - 1), 1, true);
-                if self.stop {
-                    break;
-                }
-                if score > best_score {
-                    best_score = score;
-                    best_this = Some(m);
-                    if score > alpha {
-                        alpha = score;
-                        if i > 0 {
-                            rfh = rfh.saturating_add(1);
+                let mut alpha = asp_alpha;
+                let mut iter_best = None;
+                let mut iter_best_score = i32::MIN;
+                let mut iter_rfh: u8 = 0;
+                let mut fail_high_at: Option<(usize, Move, i32)> = None;
+                for i in 0..n_root {
+                    let m = root_moves[i];
+                    let child = b.make(m);
+                    self.nodes += 1;
+                    self.stack.imp[1] = 3;
+                    self.stack.prev_to[1] = m.to;
+                    self.stack.path_hash[1] = child.hash;
+                    self.stack.rep_base[1] = if m.is_clone() { 1 } else { 0 };
+                    if BZ {
+                        self.bz_snaps[self.bz_base_offset + 1] = placement_snap(b, m);
+                        self.bz_ply[1] = BzPly {
+                            rep_base: if m.is_clone() {
+                                (self.bz_base_offset + 1) as u32
+                            } else {
+                                0
+                            },
+                            ban_start: 0,
+                            tainted: false,
+                        };
+                    }
+                    let mut score;
+                    if root_pvs && i > 0 {
+                        score = -self.negamax::<BZ>(
+                            &child,
+                            (-alpha - 1).max(-INF),
+                            (-alpha).min(INF),
+                            u32::from(depth - 1),
+                            1,
+                            true,
+                        );
+                        if !self.stop && score > alpha {
+                            score = -self.negamax::<BZ>(
+                                &child,
+                                -asp_beta,
+                                -alpha,
+                                u32::from(depth - 1),
+                                1,
+                                true,
+                            );
+                        }
+                    } else {
+                        score = -self.negamax::<BZ>(
+                            &child,
+                            -asp_beta,
+                            -alpha,
+                            u32::from(depth - 1),
+                            1,
+                            true,
+                        );
+                    }
+                    if self.stop {
+                        break;
+                    }
+                    if score > iter_best_score {
+                        iter_best_score = score;
+                        iter_best = Some(m);
+                        if score > alpha {
+                            alpha = score;
+                            if i > 0 {
+                                iter_rfh = iter_rfh.saturating_add(1);
+                            }
+                        }
+                        if !(has_completed_iter
+                            && result.score >= MATE_BOUND
+                            && iter_best_score < result.score)
+                        {
+                            self.publish_best(m);
                         }
                     }
-                    if !(has_completed_iter && result.score >= MATE_BOUND && best_score < result.score)
-                    {
-                        self.publish_best(m);
+                    if asp_beta < INF && score >= asp_beta {
+                        fail_high_at = Some((i, m, score));
+                        break;
                     }
                 }
+                if self.stop {
+                    rfh = iter_rfh;
+                    if iter_best.is_some() {
+                        best_this = iter_best;
+                        best_score = iter_best_score;
+                    } else if let Some((fm, fs)) = fh_fallback {
+                        best_this = Some(fm);
+                        best_score = fs;
+                    }
+                    break;
+                }
+                if let Some((idx, fm, fs)) = fail_high_at {
+                    fh_fallback = Some((fm, fs));
+                    if idx > 0 {
+                        root_moves[..=idx].rotate_right(1);
+                    }
+                    asp_beta = if asp_beta + delta >= MATE_BOUND {
+                        INF
+                    } else {
+                        asp_beta + delta
+                    };
+                    delta = (delta * 2).min(INF);
+                    continue;
+                }
+                if asp_alpha > -INF && iter_best_score <= asp_alpha {
+                    asp_alpha = if asp_alpha - delta <= -MATE_BOUND {
+                        -INF
+                    } else {
+                        asp_alpha - delta
+                    };
+                    delta = (delta * 2).min(INF);
+                    continue;
+                }
+                best_this = iter_best;
+                best_score = iter_best_score;
+                rfh = iter_rfh;
+                break;
             }
             if let Some(m) = best_this {
                 let forgotten_mate = has_completed_iter
@@ -343,8 +445,12 @@ impl Searcher<'_> {
                     has_completed_iter = true;
                     if !forgotten_mate {
                         if let Some(pos) = (0..n_root).find(|&i| root_moves[i] == m) {
-                            root_moves[pos] = root_moves[0];
-                            root_moves[0] = m;
+                            if root_pvs {
+                                root_moves[..=pos].rotate_right(1);
+                            } else {
+                                root_moves[pos] = root_moves[0];
+                                root_moves[0] = m;
+                            }
                         }
                     }
                 }

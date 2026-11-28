@@ -50,6 +50,7 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
     ply: u32,
     killers: &[(u32, u32); MAX_PLY],
     history: &History,
+    cont: Option<(&[[i16; 49]; 49], u8, i32)>,
     pol: Option<(&crate::policy::Head, f32)>,
 ) {
     use std::mem::MaybeUninit;
@@ -61,6 +62,13 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
     let mut targets = reach_union(me) & empty;
     let (k1, k2) = killers[ply as usize];
     let hist = &history[b.turn as usize];
+    let cont_row = cont.and_then(|(ct, prev_to, w)| {
+        if w > 0 && prev_to < 49 {
+            Some((&ct[prev_to as usize], w))
+        } else {
+            None
+        }
+    });
     let mut tt_index = usize::MAX;
 
     let mut orig_valid: u64 = 0;
@@ -104,6 +112,9 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
                     sc += ORD_KILLER;
                 }
                 sc += hist[tu][tu] / HIST_DIV;
+                if let Some((crow, cw)) = cont_row {
+                    sc += (crow[tu] as i32 * cw) / 64;
+                }
                 if HAS_POLICY {
                     let (p, w) = pol.unwrap();
                     let z = p.clone_logit_pre(to, flips, tholes, k3_to);
@@ -151,6 +162,9 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
                     sc += ORD_KILLER;
                 }
                 sc += hist[fu][tu] / HIST_DIV;
+                if let Some((crow, cw)) = cont_row {
+                    sc += (crow[tu] as i32 * cw) / 64;
+                }
                 if HAS_POLICY {
                     let (p, w) = pol.unwrap();
                     let j_orig = unsafe { orig_z[fu].assume_init() };

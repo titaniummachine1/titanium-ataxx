@@ -48,6 +48,8 @@ pub(super) fn small_net() -> &'static crate::smallnet::SmallNet {
 pub(super) struct MoveStack {
     pub(super) lists: Box<[MoveList; MAX_PLY]>,
     pub(super) pre_eval: Box<[i32; MAX_PLY]>,
+    pub(super) static_evals: Box<[i32; MAX_PLY]>,
+    pub(super) prev_to: Box<[u8; MAX_PLY]>,
     pub(super) path_hash: Box<[u64; MAX_PLY]>,
     pub(super) rep_base: Box<[u32; MAX_PLY]>,
     pub(super) imp: Box<[u8; MAX_PLY]>,
@@ -58,6 +60,8 @@ impl MoveStack {
         MoveStack {
             lists: Box::new([MoveList::new(); MAX_PLY]),
             pre_eval: Box::new([i32::MIN; MAX_PLY]),
+            static_evals: vec![i32::MIN; MAX_PLY].into_boxed_slice().try_into().unwrap(),
+            prev_to: vec![255u8; MAX_PLY].into_boxed_slice().try_into().unwrap(),
             path_hash: Box::new([0u64; MAX_PLY]),
             rep_base: Box::new([0u32; MAX_PLY]),
             imp: Box::new([3u8; MAX_PLY]),
@@ -86,6 +90,7 @@ pub struct Searcher<'a> {
     ec_imp: u32,
     killers: Box<[(u32, u32); MAX_PLY]>,
     history: Box<History>,
+    cont_hist: Box<[[i16; 49]; 49]>,
     tuple: Option<&'a TupleTable>,
     nnue: Option<&'a Nnue>,
     policy: Option<&'a crate::policy::Policy>,
@@ -154,6 +159,7 @@ impl<'a> Searcher<'a> {
             ec_imp: 1,
             killers: Box::new([(0, 0); MAX_PLY]),
             history: Box::new([[[0; 49]; 49]; 2]),
+            cont_hist: vec![[0i16; 49]; 49].into_boxed_slice().try_into().unwrap(),
             tuple: None,
             nnue: None,
             policy: None,
@@ -308,6 +314,7 @@ impl<'a> Searcher<'a> {
         self.clear_ecache();
         *self.killers = [(0, 0); MAX_PLY];
         *self.history = [[[0; 49]; 49]; 2];
+        *self.cont_hist = [[0i16; 49]; 49];
     }
 
     #[inline]
