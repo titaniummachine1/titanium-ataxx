@@ -899,6 +899,10 @@ fn pv_and_iters_are_readonly_and_node_identical() {
 fn refactor_bit_identical_to_origin_main() {
     let lim = no_time(5);
     let mut s = Searcher::with_tt_bits(16);
+    for kb in &mut s.knobs {
+        kb.v[K_ASP_W] = 0;
+        kb.v[K_ROOT_PVS] = 0;
+    }
     let b0 = Board::start();
     let r0 = s.search(&b0, &lim);
     let w0 = s.work_stats();
