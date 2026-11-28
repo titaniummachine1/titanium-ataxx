@@ -5,8 +5,8 @@ use super::eval::evaluate;
 use super::knobs::{
     knob_bucket, K_CONT_HIST, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
     K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_LMR, K_IMP_RFP, K_LMP, K_LMR_HALF, K_LMR_HIST, K_LMR_MIN,
-    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_PVS_DEDUP, K_RFP, K_RFP_DIS, K_SE_D,
-    K_SE_M, K_SN_BIAS, K_SN_D1,
+    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SN_BIAS,
+    K_SN_D1,
 };
 use super::order::{self, gen_and_score_into, kill_key, HIST_MAX, HIST_SCALE};
 use super::tt::{
@@ -603,8 +603,7 @@ impl Searcher<'_> {
                 if BZ && self.bz_ply[ply as usize + 1].tainted {
                     tainted = true;
                 }
-                let pvs_dedup = self.knobs[kbi].v[K_PVS_DEDUP] > 0;
-                if score > alpha && (!pvs_dedup || new_depth < depth as i32 || is_pv) {
+                if score > alpha {
                     self.stack.pre_eval[ply as usize + 1] = child_eval;
                     score = -self.negamax::<BZ>(&child, -beta, -alpha, depth - 1, ply + 1, true);
                     if self.stop {

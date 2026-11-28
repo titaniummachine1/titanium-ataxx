@@ -316,7 +316,7 @@ impl Searcher<'_> {
             };
             let mut best_this = None;
             let mut best_score = i32::MIN;
-            let mut root_tainted = false;
+            let root_tainted: bool;
             let rfh: u8;
             let mut fh_fallback: Option<(Move, i32)> = None;
             self.stack.path_hash[0] = b.hash;

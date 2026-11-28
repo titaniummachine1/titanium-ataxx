@@ -19,13 +19,13 @@ pub struct Knobs {
 }
 
 pub const KNOB_BUCKETS: usize = 16;
-pub const NKNOB: usize = 39;
+pub const NKNOB: usize = 38;
 
 pub const KNOB_NAMES: [&str; NKNOB] = [
     "rfp1", "rfp2", "rfp3", "rfp4", "rfp_dis", "iir", "pc_d", "pc_r", "pc_t", "pc_k", "lmr_min",
     "lmr_half", "fut_min", "fut_div", "fut_dis", "fut_ext", "pol", "lmp1", "lmp2", "lmp3", "fp_d",
     "fp_base", "fp_mul", "fp_min", "sn_d1", "sn_bias", "imp_rfp", "imp_lmr", "lmr_hist", "lmr_pv",
-    "cont_hist", "asp_w", "root_pvs", "pvs_dedup", "root_pol", "root_lmr", "root_tt", "se_d", "se_m",
+    "cont_hist", "asp_w", "root_pvs", "root_pol", "root_lmr", "root_tt", "se_d", "se_m",
 ];
 
 pub(super) const K_RFP: usize = 0;
@@ -56,19 +56,18 @@ pub(super) const K_LMR_PV: usize = 29;
 pub(super) const K_CONT_HIST: usize = 30;
 pub(super) const K_ASP_W: usize = 31;
 pub(super) const K_ROOT_PVS: usize = 32;
-pub(super) const K_PVS_DEDUP: usize = 33;
-pub(super) const K_ROOT_POL: usize = 34;
-pub(super) const K_ROOT_LMR: usize = 35;
-pub(super) const K_ROOT_TT: usize = 36;
-pub(super) const K_SE_D: usize = 37;
-pub(super) const K_SE_M: usize = 38;
+pub(super) const K_ROOT_POL: usize = 33;
+pub(super) const K_ROOT_LMR: usize = 34;
+pub(super) const K_ROOT_TT: usize = 35;
+pub(super) const K_SE_D: usize = 36;
+pub(super) const K_SE_M: usize = 37;
 
 pub const KNOB_DEFAULT: Knobs = Knobs {
     v: [
         RFP_MARGINS[0], RFP_MARGINS[1], RFP_MARGINS[2], RFP_MARGINS[3], DIS_RFP_NUM, 4, PC_D as i32,
         PC_R as i32, PC_T, PC_K, MB_LMR_MIN_IDX as i32, MB_LMR_HALFLIFE, MB_FUT_MIN_IDX as i32,
-        MB_FUT_DIV, DIS_FUT_NUM, 300, 100, 0, 0, 0, 0, 0, 0, 2, 55, 75, 0, 0, 0, 0, 0, 40, 1, 0,
-        0, 0, 0, 0, 2,
+        MB_FUT_DIV, DIS_FUT_NUM, 300, 100, 0, 0, 0, 0, 0, 0, 2, 55, 75, 0, 0, 0, 0, 0, 40, 1, 1,
+        1, 1, 7, 2,
     ],
 };
 
@@ -77,7 +76,7 @@ const KNOB_RANGE: [(i32, i32); NKNOB] = [
     (0, 512), (0, 256), (1, 10000), (0, 256), (1, 10000), (0, 512), (0, 16384), (0, 1000),
     (0, 256), (0, 256), (0, 256), (0, 8), (0, 5000), (0, 5000), (1, 256), (0, 500), (0, 300),
     (0, 1000), (0, 128), (0, 10000), (0, 1), (0, 128), (0, 1000), (0, 1), (0, 1), (0, 1), (0, 1),
-    (0, 1), (0, 32), (1, 100),
+    (0, 32), (1, 100),
 ];
 
 static KNOB_TABLE: std::sync::OnceLock<[Knobs; KNOB_BUCKETS]> = std::sync::OnceLock::new();

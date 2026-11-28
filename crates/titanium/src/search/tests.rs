@@ -902,6 +902,10 @@ fn refactor_bit_identical_to_origin_main() {
     for kb in &mut s.knobs {
         kb.v[K_ASP_W] = 0;
         kb.v[K_ROOT_PVS] = 0;
+        kb.v[K_ROOT_POL] = 0;
+        kb.v[K_ROOT_LMR] = 0;
+        kb.v[K_ROOT_TT] = 0;
+        kb.v[K_SE_D] = 0;
     }
     let b0 = Board::start();
     let r0 = s.search(&b0, &lim);
@@ -984,28 +988,28 @@ fn exp_search_knobs_default_zero_and_enabled_smoke() {
 fn exp_search_fixes_v2_default_parity_and_smoke() {
     let b = Board::start();
     let mut s_def = Searcher::with_tt_bits(16);
-    let mut s_zero = Searcher::with_tt_bits(16);
-    for kb in &mut s_zero.knobs {
-        kb.v[K_PVS_DEDUP] = 0;
-        kb.v[K_ROOT_POL] = 0;
-        kb.v[K_ROOT_LMR] = 0;
-        kb.v[K_ROOT_TT] = 0;
-        kb.v[K_SE_D] = 0;
+    let mut s_exp = Searcher::with_tt_bits(16);
+    for kb in &mut s_exp.knobs {
+        kb.v[K_ROOT_POL] = 1;
+        kb.v[K_ROOT_LMR] = 1;
+        kb.v[K_ROOT_TT] = 1;
+        kb.v[K_SE_D] = 7;
+        kb.v[K_SE_M] = 2;
     }
     let lim5 = no_time(5);
     let rc1 = s_def.search(&b, &lim5);
-    let rc2 = s_zero.search(&b, &lim5);
+    let rc2 = s_exp.search(&b, &lim5);
     assert_eq!((rc1.nodes, rc1.score, rc1.best), (rc2.nodes, rc2.score, rc2.best));
     s_def.reset_for_new_game();
-    s_zero.reset_for_new_game();
+    s_exp.reset_for_new_game();
     let rb1 = s_def.search_bz(&b, &lim5);
-    let rb2 = s_zero.search_bz(&b, &lim5);
+    let rb2 = s_exp.search_bz(&b, &lim5);
     assert_eq!((rb1.nodes, rb1.score, rb1.best), (rb2.nodes, rb2.score, rb2.best));
 
     let nn = crate::nnue::Nnue::bundled();
     let mut s_on = Searcher::with_tt_bits_unconfigured(16);
     s_on.set_nnue(Some(&nn));
-    s_on.knobs = parse_knobs("pvs_dedup=1,root_pol=1,root_lmr=1,root_tt=1,se_d=5,se_m=2").unwrap();
+    s_on.knobs = parse_knobs("root_pol=1,root_lmr=1,root_tt=1,se_d=5,se_m=2").unwrap();
     let rc = s_on.search(&b, &no_time(8));
     assert!(rc.best.is_some() && rc.depth == 8);
     s_on.reset_for_new_game();
