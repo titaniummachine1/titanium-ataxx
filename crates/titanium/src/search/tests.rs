@@ -968,4 +968,10 @@ fn exp_search_knobs_default_zero_and_enabled_smoke() {
     s_on.reset_for_new_game();
     let rb = s_on.search_bz(&b, &lim);
     assert!(rb.best.is_some() && rb.depth == 5);
+
+    // Regression: deep endgame searches reaching depth >= 34 must never index K_RFP out of bounds.
+    let end40 = Board::from_ataxx_fen("xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/xxxxxxx/oooo3 x 0 1").unwrap();
+    s_on.reset_for_new_game();
+    let re = s_on.search(&end40, &no_time(40));
+    assert!(re.best.is_some());
 }

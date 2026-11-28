@@ -137,18 +137,6 @@ impl Searcher<'_> {
         let cont_w = self.knobs[kbi].v[K_CONT_HIST];
 
         // Reverse futility pruning (fail-low): standing pat + margin still below alpha.
-        let rfp_imp_cut = if declining {
-            self.knobs[kbi].v[K_IMP_RFP]
-        } else {
-            0
-        };
-        let rfp_margin = self.knobs[kbi].v[K_RFP + (depth.max(1) - 1) as usize]
-            + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7);
-        let rfp_eff_margin = if rfp_imp_cut > 0 {
-            (rfp_margin - rfp_imp_cut).max(0)
-        } else {
-            rfp_margin
-        };
         if !is_pv
             && null_allowed
             && !(BZ && (n_banned > 0 || at_bz_horizon))
@@ -156,11 +144,24 @@ impl Searcher<'_> {
             && depth <= 4
             && alpha.abs() < MATE_BOUND
             && beta.abs() < MATE_BOUND
-            && static_eval + rfp_eff_margin < alpha
         {
-            self.heuristic_used = true;
-            self.work_add(|w| w.rfp_cuts += 1);
-            return alpha;
+            let rfp_imp_cut = if declining {
+                self.knobs[kbi].v[K_IMP_RFP]
+            } else {
+                0
+            };
+            let rfp_margin = self.knobs[kbi].v[K_RFP + (depth.max(1) - 1) as usize]
+                + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7);
+            let rfp_eff_margin = if rfp_imp_cut > 0 {
+                (rfp_margin - rfp_imp_cut).max(0)
+            } else {
+                rfp_margin
+            };
+            if static_eval + rfp_eff_margin < alpha {
+                self.heuristic_used = true;
+                self.work_add(|w| w.rfp_cuts += 1);
+                return alpha;
+            }
         }
 
         // Null-move pruning (R = 3) when enough clone targets remain and board isn't forced-pass dense.
