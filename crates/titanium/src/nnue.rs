@@ -162,6 +162,8 @@ pub struct Nnue {
     l2_wt: Aligned<f32>,
     /// psqt transposed: [bucket][feature] (one bucket's column is contiguous: ~105 KB, stays in L2)
     psqt_t: Aligned<f32>,
+    /// v5 (`T5A1` / `T5B1`): stateless L2-hot 3x3 BorderD4 NNUE (if present, handles forward/eval).
+    tnn5: Option<crate::tnn5::Tnn5>,
 }
 
 impl Nnue {
@@ -191,6 +193,40 @@ impl Nnue {
     }
 
     fn parse(d: &[u8]) -> std::io::Result<Nnue> {
+        if crate::tnn5::Tnn5::is_tnn5_magic(d) {
+            let t5 = crate::tnn5::Tnn5::parse(d)?;
+            return Ok(Nnue {
+                fingerprint: t5.fingerprint(),
+                num_feats: nnfeat::NUM_FEATS,
+                width: t5.width(),
+                l1: t5.l1(),
+                l2: t5.l2(),
+                buckets: t5.buckets(),
+                groups: nnfeat::ALL_GROUPS,
+                v2: false,
+                pairwise: false,
+                has_dis: t5.has_dis(),
+                ft: Vec::new(),
+                ftb: Vec::new(),
+                psqt: Vec::new(),
+                l1_w: Vec::new(),
+                l1_b: Vec::new(),
+                l2_w: Vec::new(),
+                l2_b: Vec::new(),
+                out_w: Vec::new(),
+                out_b: Vec::new(),
+                s57w: Vec::new(),
+                dis_w: Vec::new(),
+                dis_b: Vec::new(),
+                ftq: Aligned::empty(),
+                ftbq: Vec::new(),
+                g6tab: None,
+                l1_wt: Aligned::empty(),
+                l2_wt: Aligned::empty(),
+                psqt_t: Aligned::empty(),
+                tnn5: Some(t5),
+            });
+        }
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let has_dis = d.len() >= 4 && &d[..4] == b"TNN3";
         let v2 = d.len() >= 4 && &d[..4] == b"TNN2";
@@ -238,6 +274,7 @@ impl Nnue {
             l1_wt: Aligned::empty(),
             l2_wt: Aligned::empty(),
             psqt_t: Aligned::empty(),
+            tnn5: None,
             num_feats,
             width,
             l1,
@@ -340,6 +377,9 @@ impl Nnue {
 
     /// Fast path returning both `(eval_logit, dis_cp)` from a single shared accumulator + hidden pass.
     pub fn forward_with_dis(&self, b: &Board, s57: f32) -> (f32, i32) {
+        if let Some(ref t5) = self.tnn5 {
+            return t5.forward_with_dis(b);
+        }
         #[cfg(target_arch = "x86_64")]
         {
             match simd_tier() {
@@ -961,6 +1001,9 @@ impl Nnue {
 
     /// Exact training-parity path (plain f32, allocating): the reference the fast path is measured against.
     pub fn forward_f32(&self, b: &Board, s57: f32) -> f32 {
+        if let Some(ref t5) = self.tnn5 {
+            return t5.forward_f32(b);
+        }
         let (us, nu, them, nt) = nnfeat::both(b, self.groups);
         let w = self.width;
         let mut acc = vec![0f32; 2 * w];
@@ -1028,6 +1071,10 @@ impl Nnue {
     /// Free the raw float reference arrays (`ft` 28.7 MB + `psqt` 1.8 MB + `l1_w` 256 KB + `l2_w` 32 KB = ~30.8 MB)
     /// once the quantized/transposed fast path is built. Only `forward_f32` / tests need them.
     pub fn drop_f32_reference(&mut self) {
+        if let Some(ref mut t5) = self.tnn5 {
+            t5.drop_f32_reference();
+            return;
+        }
         self.ft = Vec::new();
         self.psqt = Vec::new();
         self.l1_w = Vec::new();

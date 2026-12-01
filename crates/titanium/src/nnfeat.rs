@@ -24,9 +24,7 @@
 //!    G6_PAR_OFF + phase * 2 + (empties & 1). phase = empties / 7 (0..7).
 //! (G4 = 8-cell pattern pairs stays OUTSIDE the accumulator: the existing tuple net as a linear skip path.)
 
-#[cfg(test)]
-use crate::board::{dist_union, jump_union};
-use crate::board::{reach_union, Board, FILE_A, FILE_G, FULL, RING1, SQUARES};
+use crate::board::{dist_union, jump_union, reach_union, Board, FILE_A, FILE_G, FULL, RING1, RING2, SQUARES};
 
 pub const G1: u32 = 1;
 pub const G2: u32 = 2;
@@ -47,6 +45,83 @@ pub const G6_PAR_OFF: usize = G6_OFF + 2 * 8 * 10;
 pub const NUM_FEATS: usize = G6_PAR_OFF + 16;
 /// G1 49 + G2 <=24 + G3 <=49 + G5 <=49 + G6 3.
 pub const MAX_ACTIVE: usize = 49 + 24 + 49 + 49 + 3;
+
+pub const DELTA_BINS: usize = 25;
+pub const GLOBAL_K: usize = 6;
+
+#[inline(always)]
+pub fn delta_bin(d: i32) -> usize {
+    (d.clamp(-12, 12) + 12) as usize
+}
+
+/// Exact deduplicated legal move count for `stones` onto `empty` (unique clone destinations + per-source jumps).
+#[inline(always)]
+pub fn legal_move_count(stones: u64, empty: u64) -> i32 {
+    let mut n = (dist_union(stones, 1) & empty).count_ones() as i32;
+    let mut s = stones;
+    while s != 0 {
+        let sq = s.trailing_zeros() as usize;
+        n += (RING2[sq] & empty).count_ones() as i32;
+        s &= s - 1;
+    }
+    n
+}
+
+/// Largest immediate material delta `max_m (2 * flips(m) + is_clone(m))` for `own` onto `empty` (0 if no legal moves).
+#[inline(always)]
+pub fn max_1ply_gain(own: u64, opp: u64, empty: u64) -> i32 {
+    let clone_land = dist_union(own, 1) & empty;
+    let jump_land = jump_union(own) & empty;
+    if clone_land == 0 && jump_land == 0 {
+        return 0;
+    }
+    let p = victim_planes(opp);
+    let best_clone = if clone_land != 0 {
+        2 * planes_max(clone_land, &p) as i32 + 1
+    } else {
+        0
+    };
+    let best_jump = if jump_land != 0 {
+        2 * planes_max(jump_land, &p) as i32
+    } else {
+        0
+    };
+    best_clone.max(best_jump)
+}
+
+/// Raw integer global state for `TNN5`: returns `(db_us, db_them, [own, opp, delta, reach_diff, mob_diff, max_1ply_gain])`.
+#[inline(always)]
+pub fn global_features_int(b: &Board) -> (usize, usize, [i32; GLOBAL_K]) {
+    let own = b.occ[b.turn as usize];
+    let opp = b.occ[(b.turn ^ 1) as usize];
+    let empty = b.empty();
+    let own_cnt = own.count_ones() as i32;
+    let opp_cnt = opp.count_ones() as i32;
+    let delta = own_cnt - opp_cnt;
+    let db_us = delta_bin(delta);
+    let db_them = (DELTA_BINS - 1) - db_us;
+    let reach_own = (reach_union(own) & empty).count_ones() as i32;
+    let reach_opp = (reach_union(opp) & empty).count_ones() as i32;
+    let mob_own = legal_move_count(own, empty);
+    let mob_opp = legal_move_count(opp, empty);
+    let max_gain = max_1ply_gain(own, opp, empty);
+    (db_us, db_them, [own_cnt, opp_cnt, delta, reach_own - reach_opp, mob_own - mob_opp, max_gain])
+}
+
+/// Global state for `TNN5` f32 path: returns `(db_us, db_them, [own/49, opp/49, delta/12, reach_diff/25, mob_diff/40, max_gain/17])`.
+#[inline(always)]
+pub fn global_features(b: &Board) -> (usize, usize, [f32; GLOBAL_K]) {
+    let (db_us, db_them, gi) = global_features_int(b);
+    let glob = [
+        gi[0] as f32 / 49.0,
+        gi[1] as f32 / 49.0,
+        gi[2] as f32 / 12.0,
+        gi[3] as f32 / 25.0,
+        gi[4] as f32 / 40.0,
+        gi[5] as f32 / 17.0,
+    ];
+    (db_us, db_them, glob)
+}
 
 /// Chebyshev-2 box around each square, excluding the square itself.
 const fn build_box2() -> [u64; SQUARES] {
