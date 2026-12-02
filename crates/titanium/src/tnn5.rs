@@ -227,7 +227,7 @@ impl Tnn5 {
             let l2 = u(16) as usize;
             let buckets = u(20) as usize;
             let flags = u(24);
-            if entries != BORDER_D4_TOTAL || width != 16 || l1 != 64 || l2 != 32 || buckets == 0 {
+            if entries != BORDER_D4_TOTAL || (width != 16 && width != 32) || l1 != 64 || l2 != 32 || buckets == 0 {
                 return Err(bad(format!("T5B1 unsupported shape: entries={entries} w={width} l1={l1} l2={l2} b={buckets}")));
             }
             let has_dis = (flags & 1) != 0;
@@ -816,19 +816,21 @@ impl Tnn5B {
         let empties = b.empty().count_ones() as usize;
         let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
         let (db_us, _, glob) = nnfeat::global_features(b);
+        let w = self.width;
+        let pdim = POOL_REGIONS * w;
 
-        let mut x = [[0.0f32; 16]; SQUARES];
+        let mut x = [[0.0f32; 32]; SQUARES];
         for sq in 0..SQUARES {
             let id = idx[sq] as usize;
-            x[sq].copy_from_slice(&self.lut[id * 16..(id + 1) * 16]);
+            x[sq][..w].copy_from_slice(&self.lut[id * w..(id + 1) * w]);
         }
 
-        let mut pools = [[0.0f32; 16]; POOL_REGIONS];
+        let mut pools = [[0.0f32; 32]; POOL_REGIONS];
         let tab = pat3::tables();
         for sq in 0..SQUARES {
             let r0 = (sq / 7) as i32;
             let c0 = (sq % 7) as i32;
-            let mut rad_sum = [[0.0f32; 16]; D4_RADII];
+            let mut rad_sum = [[0.0f32; 32]; D4_RADII];
             for src in 0..SQUARES {
                 let dr = ((src / 7) as i32 - r0).abs();
                 let dc = ((src % 7) as i32 - c0).abs();
@@ -842,16 +844,16 @@ impl Tnn5B {
                     _ => None,
                 };
                 if let Some(ri) = rad {
-                    for c in 0..16 {
+                    for c in 0..w {
                         rad_sum[ri][c] += x[src][c];
                     }
                 }
             }
             let g = tab.sq_pool_group[sq] as usize;
-            for c in 0..16 {
+            for c in 0..w {
                 let mut m = x[sq][c] + self.dw_b[c];
                 for ri in 0..D4_RADII {
-                    m += self.dw[ri * 16 + c] * rad_sum[ri][c];
+                    m += self.dw[ri * w + c] * rad_sum[ri][c];
                 }
                 let y = m.clamp(0.0, 1.0);
                 pools[0][c] += y * (1.0 / 16.0);
@@ -860,11 +862,11 @@ impl Tnn5B {
             }
         }
 
-        let mut p_in = [0.0f32; 80];
-        let drow = &self.dtab[db_us * 80..(db_us + 1) * 80];
+        let mut p_in = [0.0f32; 160];
+        let drow = &self.dtab[db_us * pdim..(db_us + 1) * pdim];
         for reg in 0..POOL_REGIONS {
-            for c in 0..16 {
-                let k = reg * 16 + c;
+            for c in 0..w {
+                let k = reg * w + c;
                 p_in[k] = (pools[reg][c] + drow[k]).clamp(0.0, 1.0);
             }
         }
@@ -873,9 +875,9 @@ impl Tnn5B {
         let fg_off = (bucket * DELTA_BINS + db_us) * 64;
         for j in 0..64 {
             let r = bucket * 64 + j;
-            let row = &self.l1_w[r * 80..(r + 1) * 80];
+            let row = &self.l1_w[r * pdim..(r + 1) * pdim];
             let mut s = self.l1_b[r];
-            for k in 0..80 {
+            for k in 0..pdim {
                 s += row[k] * p_in[k];
             }
             let grow = &self.l1_gw[r * GLOBAL_K..(r + 1) * GLOBAL_K];
@@ -927,16 +929,18 @@ impl Tnn5B {
         let empties = b.empty().count_ones() as usize;
         let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
         let (db_us, _, gi) = nnfeat::global_features_int(b);
+        let w = self.width;
+        let pdim = POOL_REGIONS * w;
 
-        let mut grid = [[0i16; 16]; 121];
+        let mut grid = [[0i16; 32]; 121];
         for r in 0..7usize {
             for c in 0..7usize {
                 let id = idx[r * 7 + c] as usize;
-                let row = &self.lut_i16[id * 16..(id + 1) * 16];
-                grid[(r + 2) * 11 + (c + 2)].copy_from_slice(row);
+                let row = &self.lut_i16[id * w..(id + 1) * w];
+                grid[(r + 2) * 11 + (c + 2)][..w].copy_from_slice(row);
             }
         }
-        let mut g = [[0i16; 16]; 4];
+        let mut g = [[0i16; 32]; 4];
         let tab = pat3::tables();
         let top_y = 1i16 << self.sh_y;
         let res_shift = 15 - self.sh_dw as i32;
@@ -945,8 +949,8 @@ impl Tnn5B {
             for c in 2..9usize {
                 let base = r * 11 + c;
                 let center = grid[base];
-                let mut sums = [[0i16; 16]; 6];
-                for ch in 0..16 {
+                let mut sums = [[0i16; 32]; 6];
+                for ch in 0..w {
                     sums[0][ch] = center[ch];
                     sums[1][ch] = grid[base - 11][ch] + grid[base + 11][ch] + grid[base - 1][ch] + grid[base + 1][ch];
                     sums[2][ch] = grid[base - 12][ch] + grid[base - 10][ch] + grid[base + 10][ch] + grid[base + 12][ch];
@@ -956,10 +960,10 @@ impl Tnn5B {
                     sums[5][ch] = grid[base - 24][ch] + grid[base - 20][ch] + grid[base + 20][ch] + grid[base + 24][ch];
                 }
                 let grp = tab.sq_pool_group[sq] as usize;
-                for ch in 0..16 {
+                for ch in 0..w {
                     let mut m = (center[ch] >> res_shift) as i32 + self.dw_b_i16[ch] as i32;
                     for ri in 0..6 {
-                        let prod = (sums[ri][ch] as i32 * self.dw_i16[ri * 16 + ch] as i32 + 16384) >> 15;
+                        let prod = (sums[ri][ch] as i32 * self.dw_i16[ri * w + ch] as i32 + 16384) >> 15;
                         m += prod;
                     }
                     g[grp][ch] += (m.clamp(0, top_y as i32)) as i16;
@@ -967,16 +971,16 @@ impl Tnn5B {
                 sq += 1;
             }
         }
-        let drow = &self.dtab_i16[db_us * 80..(db_us + 1) * 80];
-        let mut p_i16 = [0i16; 80];
+        let drow = &self.dtab_i16[db_us * pdim..(db_us + 1) * pdim];
+        let mut p_i16 = [0i16; 160];
         let shifts = [4i32, 3, 3, 3, 2];
-        for ch in 0..16 {
+        for ch in 0..w {
             let glob = g[0][ch] + g[1][ch] + g[2][ch] + g[3][ch];
             let vals = [glob, g[0][ch], g[1][ch], g[2][ch], g[3][ch]];
             for reg in 0..5 {
                 let s = shifts[reg];
                 let q = (vals[reg] + (1i16 << (s - 1))) >> s;
-                p_i16[reg * 16 + ch] = q.saturating_add(drow[reg * 16 + ch]).clamp(0, top_y);
+                p_i16[reg * w + ch] = q.saturating_add(drow[reg * w + ch]).clamp(0, top_y);
             }
         }
 
@@ -987,9 +991,9 @@ impl Tnn5B {
         let fg_off = (bucket * DELTA_BINS + db_us) * 64;
         for j in 0..64 {
             let r = bucket * 64 + j;
-            let row = &self.l1_w_i16[r * 80..(r + 1) * 80];
+            let row = &self.l1_w_i16[r * pdim..(r + 1) * pdim];
             let mut s = self.l1_b_i32[r];
-            for k in 0..80 {
+            for k in 0..pdim {
                 s += p_i16[k] as i32 * row[k] as i32;
             }
             let grow = &self.l1_gw_i32[r * GLOBAL_K..(r + 1) * GLOBAL_K];
@@ -1046,6 +1050,16 @@ impl Tnn5B {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi2")]
     unsafe fn forward_avx2_kernel<const PF: usize>(&self, b: &Board) -> (f32, i32) {
+        if self.width == 16 {
+            self.forward_avx2_w16::<PF>(b)
+        } else {
+            self.forward_avx2_w32::<PF>(b)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi2")]
+    unsafe fn forward_avx2_w16<const PF: usize>(&self, b: &Board) -> (f32, i32) {
         use std::arch::x86_64::*;
         let mut idx = [0u16; SQUARES];
         pat3::extract_49_border_d4_bmi2(b.me(), b.opp(), &mut idx);
@@ -1172,6 +1186,150 @@ impl Tnn5B {
             );
         }
 
+        self.avx2_finish_head(&h1_raw, bucket, db_us)
+    }
+
+    /// Two-half 16-lane AVX2 frontend for width = 32 (B3-32-D4DW5), reusing one L1d-hot grid[121] to avoid register spills.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi2")]
+    unsafe fn forward_avx2_w32<const PF: usize>(&self, b: &Board) -> (f32, i32) {
+        use std::arch::x86_64::*;
+        let mut idx = [0u16; SQUARES];
+        pat3::extract_49_border_d4_bmi2(b.me(), b.opp(), &mut idx);
+        let empties = b.empty().count_ones() as usize;
+        let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
+        let (db_us, _, gi) = nnfeat::global_features_int(b);
+
+        let z = _mm256_setzero_si256();
+        let top_y = _mm256_set1_epi16(1i16 << self.sh_y);
+        let res_sh = _mm_cvtsi32_si128(15 - self.sh_dw as i32);
+        let rnd4 = _mm256_set1_epi16(8);
+        let rnd3 = _mm256_set1_epi16(4);
+        let rnd2 = _mm256_set1_epi16(2);
+        let lp = self.lut_i16.0.as_ptr();
+        let tab = pat3::tables();
+        let mut grid = [_mm256_setzero_si256(); 121];
+        let mut pv_lo = [z; 5];
+        let mut pv_hi = [z; 5];
+
+        for h in 0..2usize {
+            for r in 0..7usize {
+                for c in 0..7usize {
+                    let sq = r * 7 + c;
+                    if PF > 0 && sq + PF < SQUARES {
+                        let nidx = *idx.get_unchecked(sq + PF) as usize;
+                        _mm_prefetch(lp.add(nidx * 32 + h * 16) as *const i8, _MM_HINT_T0);
+                    }
+                    let id = *idx.get_unchecked(sq) as usize;
+                    *grid.get_unchecked_mut((r + 2) * 11 + (c + 2)) =
+                        _mm256_loadu_si256(lp.add(id * 32 + h * 16) as *const __m256i);
+                }
+            }
+
+            let dwb = _mm256_loadu_si256(self.dw_b_i16.0.as_ptr().add(h * 16) as *const __m256i);
+            let wptr = self.dw_i16.0.as_ptr() as *const __m256i;
+            let w0 = _mm256_loadu_si256(wptr.add(h));
+            let w1 = _mm256_loadu_si256(wptr.add(2 + h));
+            let w2 = _mm256_loadu_si256(wptr.add(4 + h));
+            let w3 = _mm256_loadu_si256(wptr.add(6 + h));
+            let w4 = _mm256_loadu_si256(wptr.add(8 + h));
+            let w5 = _mm256_loadu_si256(wptr.add(10 + h));
+
+            let mut g0 = z;
+            let mut g1 = z;
+            let mut g2 = z;
+            let mut g3 = z;
+            let mut sq = 0usize;
+            for r in 2..9usize {
+                for c in 2..9usize {
+                    let base = r * 11 + c;
+                    let sg = |a: isize, b: isize, d: isize, e: isize| -> __m256i {
+                        _mm256_add_epi16(
+                            _mm256_add_epi16(*grid.get_unchecked((base as isize + a) as usize), *grid.get_unchecked((base as isize + b) as usize)),
+                            _mm256_add_epi16(*grid.get_unchecked((base as isize + d) as usize), *grid.get_unchecked((base as isize + e) as usize)),
+                        )
+                    };
+                    let center = *grid.get_unchecked(base);
+                    let s1 = sg(-11, 11, -1, 1);
+                    let s2 = sg(-12, -10, 10, 12);
+                    let s3 = sg(-22, 22, -2, 2);
+                    let s4 = _mm256_add_epi16(sg(-23, -21, 21, 23), sg(-13, -9, 9, 13));
+                    let s5 = sg(-24, -20, 20, 24);
+
+                    let a0 = _mm256_add_epi16(_mm256_mulhrs_epi16(center, w0), _mm256_mulhrs_epi16(s1, w1));
+                    let a1 = _mm256_add_epi16(_mm256_mulhrs_epi16(s2, w2), _mm256_mulhrs_epi16(s3, w3));
+                    let a2 = _mm256_add_epi16(_mm256_mulhrs_epi16(s4, w4), _mm256_mulhrs_epi16(s5, w5));
+                    let mixed = _mm256_add_epi16(_mm256_add_epi16(a0, a1), a2);
+
+                    let c_res = _mm256_sra_epi16(center, res_sh);
+                    let act = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_adds_epi16(c_res, dwb), mixed), z), top_y);
+                    match *tab.sq_pool_group.get_unchecked(sq) {
+                        0 => g0 = _mm256_add_epi16(g0, act),
+                        1 => g1 = _mm256_add_epi16(g1, act),
+                        2 => g2 = _mm256_add_epi16(g2, act),
+                        _ => g3 = _mm256_add_epi16(g3, act),
+                    }
+                    sq += 1;
+                }
+            }
+
+            let glob = _mm256_add_epi16(_mm256_add_epi16(g0, g1), _mm256_add_epi16(g2, g3));
+            let dp = self.dtab_i16.0.as_ptr().add(db_us * 160) as *const __m256i;
+            let dst = if h == 0 { &mut pv_lo } else { &mut pv_hi };
+            dst[0] = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_srai_epi16::<4>(_mm256_adds_epi16(glob, rnd4)), _mm256_loadu_si256(dp.add(h))), z), top_y);
+            dst[1] = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_srai_epi16::<3>(_mm256_adds_epi16(g0, rnd3)), _mm256_loadu_si256(dp.add(2 + h))), z), top_y);
+            dst[2] = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_srai_epi16::<3>(_mm256_adds_epi16(g1, rnd3)), _mm256_loadu_si256(dp.add(4 + h))), z), top_y);
+            dst[3] = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_srai_epi16::<3>(_mm256_adds_epi16(g2, rnd3)), _mm256_loadu_si256(dp.add(6 + h))), z), top_y);
+            dst[4] = _mm256_min_epi16(_mm256_max_epi16(_mm256_adds_epi16(_mm256_srai_epi16::<2>(_mm256_adds_epi16(g3, rnd2)), _mm256_loadu_si256(dp.add(8 + h))), z), top_y);
+        }
+
+        // Strict-integer L1 (160 -> 64) via vpmaddwd (10 YMMs per row: [reg0_lo, reg0_hi, ..., reg4_lo, reg4_hi])
+        let wp = self.l1_w_i16.0.as_ptr().add(bucket * 64 * 160) as *const __m256i;
+        let l1bp = self.l1_b_i32.0.as_ptr().add(bucket * 64);
+        let l1gp = self.l1_gw_i32.0.as_ptr().add(bucket * 64 * GLOBAL_K);
+
+        let mut h1_raw = [0i32; 64];
+        for o4 in (0..64).step_by(4) {
+            let dot = |p: *const __m256i| -> __m256i {
+                let mut acc = z;
+                for reg in 0..5usize {
+                    let lo = _mm256_madd_epi16(pv_lo[reg], _mm256_loadu_si256(p.add(reg * 2)));
+                    let hi = _mm256_madd_epi16(pv_hi[reg], _mm256_loadu_si256(p.add(reg * 2 + 1)));
+                    acc = _mm256_add_epi32(acc, _mm256_add_epi32(lo, hi));
+                }
+                acc
+            };
+            let h01 = _mm256_hadd_epi32(dot(wp.add(o4 * 10)), dot(wp.add((o4 + 1) * 10)));
+            let h23 = _mm256_hadd_epi32(dot(wp.add((o4 + 2) * 10)), dot(wp.add((o4 + 3) * 10)));
+            let h0123 = _mm256_hadd_epi32(h01, h23);
+            let sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256::<1>(h0123));
+            let sums = _mm_add_epi32(sum4, _mm_loadu_si128(l1bp.add(o4) as *const __m128i));
+
+            let mut tmp = [0i32; 4];
+            _mm_storeu_si128(tmp.as_mut_ptr() as *mut __m128i, sums);
+            for j in 0..4 {
+                let gr = l1gp.add((o4 + j) * GLOBAL_K);
+                tmp[j] += *gr * gi[0]
+                    + *gr.add(1) * gi[1]
+                    + *gr.add(2) * gi[2]
+                    + *gr.add(3) * gi[3]
+                    + *gr.add(4) * gi[4]
+                    + *gr.add(5) * gi[5];
+            }
+            _mm_storeu_si128(
+                h1_raw.as_mut_ptr().add(o4) as *mut __m128i,
+                _mm_loadu_si128(tmp.as_ptr() as *const __m128i),
+            );
+        }
+
+        self.avx2_finish_head(&h1_raw, bucket, db_us)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi2")]
+    unsafe fn avx2_finish_head(&self, h1_raw: &[i32; 64], bucket: usize, db_us: usize) -> (f32, i32) {
+        use std::arch::x86_64::*;
+        let z = _mm256_setzero_si256();
         // Vectorized CReLU + FiLM on 64 lanes -> h1_i16[64] and h1_c[64] both at scale 2^10 = 1024
         let sh_hc = self.sh_y as i32 + self.sh_w1 as i32 - 10;
         let sh1 = _mm256_set1_epi32(sh_hc);
@@ -1343,10 +1501,11 @@ mod tests {
         out
     }
 
-    fn build_test_t5b_bytes(seed: u32) -> Vec<u8> {
+    fn build_test_t5b_bytes_with_width(width: usize, seed: u32) -> Vec<u8> {
+        let pdim = POOL_REGIONS * width;
         let mut out = Vec::new();
         out.extend_from_slice(T5B_MAGIC);
-        for v in [BORDER_D4_TOTAL as u32, 16, 64, 32, 15, 1] {
+        for v in [BORDER_D4_TOTAL as u32, width as u32, 64, 32, 15, 1] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         let push = |out: &mut Vec<u8>, v: &[f32]| {
@@ -1354,11 +1513,11 @@ mod tests {
                 out.extend_from_slice(&x.to_le_bytes());
             }
         };
-        push(&mut out, &det_f32(BORDER_D4_TOTAL * 16, 1.9, seed));
-        push(&mut out, &det_f32(D4_RADII * 16, 1.5, seed + 1));
-        push(&mut out, &det_f32(16, 0.5, seed + 2));
-        push(&mut out, &det_f32(DELTA_BINS * 80, 1.2, seed + 3));
-        push(&mut out, &det_f32(15 * 64 * 80, 1.5, seed + 4));
+        push(&mut out, &det_f32(BORDER_D4_TOTAL * width, 1.9, seed));
+        push(&mut out, &det_f32(D4_RADII * width, 1.5, seed + 1));
+        push(&mut out, &det_f32(width, 0.5, seed + 2));
+        push(&mut out, &det_f32(DELTA_BINS * pdim, 1.2, seed + 3));
+        push(&mut out, &det_f32(15 * 64 * pdim, 1.5, seed + 4));
         push(&mut out, &det_f32(15 * 64, 0.5, seed + 5));
         push(&mut out, &det_f32(15 * 64 * GLOBAL_K, 1.2, seed + 6));
         push(&mut out, &det_f32(15 * DELTA_BINS * 64, 1.5, seed + 7));
@@ -1370,6 +1529,10 @@ mod tests {
         push(&mut out, &det_f32(15 * 96, 0.6, seed + 13));
         push(&mut out, &det_f32(15, 0.3, seed + 14));
         out
+    }
+
+    fn build_test_t5b_bytes(seed: u32) -> Vec<u8> {
+        build_test_t5b_bytes_with_width(16, seed)
     }
 
     #[test]
@@ -1401,6 +1564,24 @@ mod tests {
         }
         assert!(max_a_cp < 80.0, "T5A quant diff too large: {max_a_cp}");
         assert!(max_b_cp < 80.0, "T5B quant diff too large: {max_b_cp}");
+    }
+
+    #[test]
+    fn t5b32_int_and_avx2_match_f32() {
+        let boards = rand_boards(128);
+        let net_b32 = match Tnn5::parse(&build_test_t5b_bytes_with_width(32, 303)).unwrap() {
+            Tnn5::TrackB(b) => b,
+            _ => unreachable!(),
+        };
+        let mut max_diff = 0.0f32;
+        for b in &boards {
+            let fb = net_b32.forward_f32(b);
+            let (ib, db) = net_b32.forward_with_dis(b);
+            let (sb, dsb) = net_b32.forward_int_scalar(b);
+            assert!((ib - sb).abs() < 1e-6 && db == dsb, "T5B32 AVX2 vs scalar mismatch: {ib}/{db} vs {sb}/{dsb}");
+            max_diff = max_diff.max((fb - ib).abs());
+        }
+        assert!(max_diff < 0.15, "T5B32 quant diff too large: {max_diff}");
     }
 
     #[test]
