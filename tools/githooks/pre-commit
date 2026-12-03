@@ -16,4 +16,25 @@ if [ "$branch" != "main" ]; then
     exit 1
   fi
 fi
+
+# Secret hygiene (user order 2026-12-03, D2004): never commit credentials or
+# session material. Filenames AND added-line content are scanned; only offending
+# filenames are ever printed (values never leave the diff).
+secret_hits="$(mktemp)"
+git diff --cached --name-only -z --diff-filter=ACM | tr '\0' '\n' > "${secret_hits}.files"
+grep -iE '(^|/)\.env(\..*)?$|(^|/)[^/]*\.(pem|key)$|credentials\.json|secret|token|cookie' "${secret_hits}.files" | sed 's/^/[file] /' > "${secret_hits}.bad" || true
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  if git diff --cached -U0 -- "$f" | grep -qE '^\++[^+].*(sk-[A-Za-z0-9]{20,}|ak-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|Authorization:[[:space:]]*Bearer )'; then
+    echo "[content] $f" >> "${secret_hits}.bad"
+  fi
+done < "${secret_hits}.files"
+if [ -s "${secret_hits}.bad" ]; then
+  echo "BLOCKED: refusing to commit possible credentials:" >&2
+  sed 's/^/  /' "${secret_hits}.bad" >&2
+  echo "  Keep secrets in env vars or %USERPROFILE%\\.secrets\\, never in the repo." >&2
+  rm -f "$secret_hits" "${secret_hits}.files" "${secret_hits}.bad"
+  exit 1
+fi
+rm -f "$secret_hits" "${secret_hits}.files" "${secret_hits}.bad"
 exit 0

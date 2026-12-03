@@ -59,3 +59,16 @@ Thumbs.db
 /opencode.json
 /.opencode/
 /HANDOFFS.md
+
+# Secrets & credentials (never committed; user order 2026-12-03, D2004)
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*token*
+*cookie*
+credentials.json
+# Local job runtime & run registry (machine state, never committed)
+.ti-jobs/
+runs.jsonl
