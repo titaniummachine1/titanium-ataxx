@@ -150,6 +150,31 @@ impl Searcher<'_> {
         let slmr_mode = self.knobs[kbi].v[K_SLMR];
         let slmr_hist_w = self.knobs[kbi].v[K_SLMR_HIST];
 
+        // Fail-high static pruning (beta-side RFP, Track C1): fills the d=1..4
+        // beta-side pruning gap in Botzone (where NMP is disabled and ProbCut
+        // starts at pc_d >= 5). Mirrors main's fail-low RFP guards + clone_targets >= 2
+        // zugzwang guard.
+        if excluded == 0
+            && !is_pv
+            && null_allowed
+            && !(BZ && (n_banned > 0 || at_bz_horizon))
+            && ply > 0
+            && (1..=4).contains(&depth)
+            && alpha.abs() < MATE_BOUND
+            && beta.abs() < MATE_BOUND
+        {
+            let clone_targets = (box1(b.occ[b.turn as usize]) & b.empty()).count_ones();
+            if clone_targets >= 2 {
+                let fh_margin = self.knobs[kbi].v[K_RFP + (depth - 1) as usize]
+                    + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7);
+                if static_eval - fh_margin >= beta {
+                    self.heuristic_used = true;
+                    self.work_add(|w| w.rfp_cuts += 1);
+                    return beta;
+                }
+            }
+        }
+
         // Reverse futility pruning (fail-low): standing pat + margin still below alpha.
         if excluded == 0
             && !is_pv
@@ -203,40 +228,7 @@ impl Searcher<'_> {
             }
         }
 
-        // ProbCut: shallow null-window check at elevated beta scaled by disagreement.
-        if excluded == 0
-            && null_allowed
-            && !(BZ && (n_banned > 0 || at_bz_horizon))
-            && ply > 0
-            && depth >= self.knobs[kbi].v[K_PC_D] as u32
-            && beta - alpha == 1
-            && beta.abs() < MATE_BOUND
-        {
-            let (pc_t, pc_k) = (self.knobs[kbi].v[K_PC_T], self.knobs[kbi].v[K_PC_K]);
-            let pc_beta = beta + pc_t + ((node_dis * pc_k) >> 7);
-            if pc_beta < MATE_BOUND && static_eval + 50 >= pc_beta - 2 * pc_t {
-                let score = self.negamax::<BZ>(
-                    b,
-                    pc_beta - 1,
-                    pc_beta,
-                    depth - self.knobs[kbi].v[K_PC_R] as u32,
-                    ply,
-                    false,
-                );
-                if self.stop {
-                    return 0;
-                }
-                let pc_tainted = BZ && self.bz_ply[ply as usize].tainted;
-                if BZ {
-                    self.bz_ply[ply as usize].tainted = false;
-                }
-                if score >= pc_beta && score < MATE_BOUND && !pc_tainted && !at_bz_horizon {
-                    self.heuristic_used = true;
-                    self.work_add(|w| w.probcut_cuts += 1);
-                    return score - (pc_beta - beta);
-                }
-            }
-        }
+        // (Legacy full-position ProbCut removed; replaced by Top-3 Smart ProbCut after movegen.)
 
         if depth == 0 {
             if BZ
@@ -407,11 +399,13 @@ impl Searcher<'_> {
             let pw = match (active_pol, self.nnue) {
                 (Some(pol), Some(_)) if depth >= self.pol_min => {
                     let k = self.knobs[kbi].v[K_POL];
-                    let w = if k == 100 {
+                    let base_w = if k == 100 {
                         self.pol_w
                     } else {
                         self.pol_w * k as f32 / 100.0
                     };
+                    let dis_scale = 1.0 + ((node_dis - 100).clamp(-80, 160) as f32) * 0.0015;
+                    let w = base_w * dis_scale;
                     let list = &mut self.stack.lists[ply as usize];
                     gen_and_score_into::<true, true>(
                         b,
@@ -448,6 +442,102 @@ impl Searcher<'_> {
             }
             pw
         };
+
+        // Top-3 Smart ProbCut (Track C123): verify only top-3 ordered moves from
+        // `list` at ply+1 with a NEGATED zero-window (-move_pc_beta, -move_pc_beta + 1),
+        // tighter static entry gate (+60), stat_hist beta modulation, and quiet node_dis extra R.
+        let pc_d = self.knobs[kbi].v[K_PC_D] as u32;
+        if excluded == 0
+            && null_allowed
+            && !(BZ && (n_banned > 0 || at_bz_horizon))
+            && ply > 0
+            && depth >= pc_d
+            && beta - alpha == 1
+            && beta.abs() < MATE_BOUND
+        {
+            let (pc_t, pc_k) = (self.knobs[kbi].v[K_PC_T], self.knobs[kbi].v[K_PC_K]);
+            let pc_beta = beta + pc_t + ((node_dis * pc_k) >> 7);
+            let pc_r_base = self.knobs[kbi].v[K_PC_R] as u32;
+            let pc_r = pc_r_base + u32::from(node_dis < 80 && depth >= pc_d + 2);
+            let pc_depth = depth.saturating_sub(1 + pc_r);
+            let tt_upper_blocks = tt_entry_flag == FLAG_UPPER
+                && tt_entry_depth >= pc_depth + 1
+                && tt_entry_score < pc_beta;
+            if pc_beta < MATE_BOUND && static_eval + 60 >= pc_beta && !tt_upper_blocks {
+                let mut top = [(i32::MIN, usize::MAX); 3];
+                {
+                    let list = &self.stack.lists[ply as usize];
+                    for i in 0..list.len() {
+                        let s = list.score_at(i);
+                        if s <= top[2].0 {
+                            continue;
+                        }
+                        let mut j = 2;
+                        while j > 0 && s > top[j - 1].0 {
+                            top[j] = top[j - 1];
+                            j -= 1;
+                        }
+                        top[j] = (s, i);
+                    }
+                }
+                let mut cand = [Move::PASS; 3];
+                let mut n_cand = 0usize;
+                {
+                    let list = &self.stack.lists[ply as usize];
+                    for &(_, idx) in &top {
+                        if idx == usize::MAX {
+                            break;
+                        }
+                        cand[n_cand] = list.move_at(idx);
+                        n_cand += 1;
+                    }
+                }
+                for &m in &cand[..n_cand] {
+                    let mut c_snap = (0u64, 0u64);
+                    if BZ && !m.is_clone() && n_banned > 0 {
+                        c_snap = placement_snap(b, m);
+                        if self.is_bz_snap_banned(cur_v, rbase, ban_start, n_banned, banned_overflow, c_snap) {
+                            continue;
+                        }
+                    }
+                    let (hf, ht) = order::hist_key(m);
+                    let sh = self.stat_hist[b.turn as usize][hf][ht] as i32;
+                    let move_pc_beta = (pc_beta - ((sh * 40) >> 14)).clamp(beta + 50, MATE_BOUND - 1);
+                    let child = b.make(m);
+                    self.nodes += 1;
+                    if !BZ && !m.is_clone() && self.is_classic_rep(ply, child.hash) {
+                        self.work_add(|w| w.made_unscored += 1);
+                        continue;
+                    }
+                    self.prefetch_child(child.hash);
+                    self.stack.imp[ply as usize + 1] = 1;
+                    self.stack.prev_to[ply as usize + 1] = m.to;
+                    self.stack.pre_eval[ply as usize + 1] = i32::MIN;
+                    if BZ {
+                        self.push_bz_child(b, m, ply, cur_v, rbase, ban_start, n_banned, c_snap);
+                    } else {
+                        self.push_classic_rep_path(m, child.hash, ply);
+                    }
+                    let score = -self.negamax::<BZ>(
+                        &child,
+                        -move_pc_beta,
+                        -move_pc_beta + 1,
+                        pc_depth,
+                        ply + 1,
+                        false,
+                    );
+                    if self.stop {
+                        return 0;
+                    }
+                    let pc_tainted = BZ && self.bz_ply[ply as usize + 1].tainted;
+                    if score >= move_pc_beta && score < MATE_BOUND && !pc_tainted && !at_bz_horizon {
+                        self.heuristic_used = true;
+                        self.work_add(|w| w.probcut_cuts += 1);
+                        return score - (move_pc_beta - beta);
+                    }
+                }
+            }
+        }
 
         let mut sn_parent: Option<crate::smallnet::Acc> = None;
         let mut lmr_cnt = 0i32;

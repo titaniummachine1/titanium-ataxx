@@ -66,6 +66,19 @@ pub(super) fn smart_reduction(
         r_fp += p.imp;
     }
     r_fp -= (node_dis * p.dis) >> 8;
+    // PUCT uncertainty x prior interaction (Track C3):
+    // High node_dis + strong policy prior -> protect/reduce less;
+    // Low node_dis + weak policy prior -> reduce harder.
+    let dis_pos = (node_dis - 100).clamp(0, 220);
+    let prior_pos = (160 - logit_gap_64).clamp(0, 160);
+    if dis_pos > 0 && prior_pos > 0 {
+        r_fp -= (dis_pos * prior_pos) >> 9;
+    }
+    let dis_quiet = (100 - node_dis).clamp(0, 100);
+    let gap_weak = (logit_gap_64 - 96).clamp(0, 256);
+    if dis_quiet > 0 && gap_weak > 0 {
+        r_fp += (dis_quiet * gap_weak) >> 9;
+    }
     if is_killer {
         r_fp -= 48;
     }
