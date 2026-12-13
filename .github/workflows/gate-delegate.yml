@@ -93,7 +93,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Resolve gate parameters
-        shell: pwsh
+        shell: powershell
         run: |
           $testRef = '${{ inputs.test_ref }}'
           if (-not $testRef) { $testRef = '${{ github.sha }}' }
@@ -113,12 +113,12 @@ jobs:
           Write-Output "gate: test=$testRef base=$baseRef compute=$compute threads=$threads"
 
       - name: Fetch candidate into the laptop engine checkout
-        shell: pwsh
+        shell: powershell
         working-directory: C:\gitProjects\mainpromo-ataxx
         run: git fetch origin $env:TEST_REF --force
 
       - name: Run hub gate on the laptop (GitHub only delegates)
-        shell: pwsh
+        shell: powershell
         working-directory: C:\gitProjects\mainpromo-ataxx
         env:
           GATE_KIND: ${{ inputs.kind || 'search' }}
@@ -136,7 +136,7 @@ jobs:
 
       - name: Publish gate summary + artifact (3-day retention, pruned by policy)
         if: always()
-        shell: pwsh
+        shell: powershell
         working-directory: C:\gitProjects\mainpromo-ataxx
         run: |
           $latest = Get-ChildItem 'logs\gates' -Directory -ErrorAction SilentlyContinue |
