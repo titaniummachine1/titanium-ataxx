@@ -743,7 +743,7 @@ fn nnbench_cmd(boards: Option<String>, tup_spec: Option<String>, nnue: Option<St
         });
     }
     if let Some(p) = &nnue {
-        if let Ok(net) = titanium::nnue::Nnue::load(p) {
+        if let Ok(mut net) = titanium::nnue::Nnue::load(p) {
             time("full search eval S57 (hand eval + tuple)", &mut || {
                 let t = load_tuple_preset(&tup_spec).ok().flatten();
                 bs.iter()
@@ -758,6 +758,7 @@ fn nnbench_cmd(boards: Option<String>, tup_spec: Option<String>, nnue: Option<St
             time("NNUE features+accumulate only", &mut || {
                 bs.iter().map(|b| black_box(net.bench_ft(b)) as u64).sum()
             });
+            net.drop_f32_reference(); // production parity: bundled_static drops f32 refs before play
             time("NNUE eval fast (int16 FT, sparse L1)", &mut || {
                 bs.iter().map(|b| black_box(net.eval(b, 0)) as u64).sum()
             });

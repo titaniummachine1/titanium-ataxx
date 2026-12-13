@@ -45,6 +45,73 @@ pub(super) fn small_net() -> &'static crate::smallnet::SmallNet {
     SN.get_or_init(crate::smallnet::SmallNet::builtin)
 }
 
+thread_local! {
+    /// (occ0, occ1, turn, eval_ply, eval_cp, dis_cp) per big-net eval, when enabled by benches.
+    static EVAL_TRACE: std::cell::RefCell<Vec<(u64, u64, u8, u32, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static EVAL_TRACE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// rdtsc stage accumulators (cycles): 0 ec_get, 1 kernel extract, 2 kernel globals,
+/// 3 kernel acc, 4 kernel head, 5 sn parent_acc(+hand), 6 sn child_bound, 7 ec_put.
+/// Static atomics (bench-only; aggregates across threads when profiled in parallel).
+static EVAL_PROF: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static EVAL_PROF_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn eval_profile_on() -> bool {
+    EVAL_PROF_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_eval_profile(on: bool) {
+    if on {
+        for c in &EVAL_PROF {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    EVAL_PROF_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn prof_add(idx: usize, cyc: u64) {
+    EVAL_PROF[idx].fetch_add(cyc, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn prof_take() -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for (i, c) in EVAL_PROF.iter().enumerate() {
+        out[i] = c.swap(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
+}
+
+#[inline(always)]
+pub(crate) fn prof_ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut aux = 0u32;
+        std::arch::x86_64::__rdtscp(&mut aux)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+pub(crate) fn eval_trace_on() -> bool {
+    EVAL_TRACE_ON.with(|c| c.get())
+}
+
+#[allow(dead_code)] // bench-only API (tnn5 lazy-incr bench test)
+pub(crate) fn set_eval_trace(on: bool) {
+    EVAL_TRACE_ON.with(|c| c.set(on));
+    if on {
+        EVAL_TRACE.with(|t| t.borrow_mut().clear());
+    }
+}
+
+#[allow(dead_code)] // bench-only API (tnn5 lazy-incr bench test)
+pub(crate) fn take_eval_trace() -> Vec<(u64, u64, u8, u32, i32, i32)> {
+    EVAL_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
 /// Pre-allocated per-ply search scratch stacks (reused across searches, zero heap work in tree).
 pub(super) struct MoveStack {
     pub(super) lists: Box<[MoveList; MAX_PLY]>,
@@ -111,6 +178,9 @@ pub struct Searcher<'a> {
     bz_max_plies: u32,
     bz_ply: Box<[BzPly; MAX_PLY]>,
     bz_banned: Vec<(u64, u64)>,
+    eval_ply: u32,
+    t5a_stack: Vec<Option<crate::tnn5::T5aIncrState>>,
+    t5a_incr_on: bool,
 }
 
 fn native_now_ms() -> f64 {
@@ -181,6 +251,9 @@ impl<'a> Searcher<'a> {
             bz_max_plies: u32::MAX,
             bz_ply: Box::new([BzPly::default(); MAX_PLY]),
             bz_banned: Vec::with_capacity(256),
+            eval_ply: 0,
+            t5a_stack: Vec::new(),
+            t5a_incr_on: false,
         }
     }
 
@@ -258,24 +331,38 @@ impl<'a> Searcher<'a> {
     }
 
     #[inline]
-    pub(super) fn leaf_eval(&mut self, b: &Board) -> i32 {
-        self.leaf_eval_with_dis(b).0
+    pub(super) fn leaf_eval(&mut self, b: &Board, ply: u32) -> i32 {
+        self.leaf_eval_with_dis(b, ply).0
     }
 
     #[inline]
-    pub(super) fn leaf_eval_with_dis(&mut self, b: &Board) -> (i32, i32) {
+    pub(super) fn leaf_eval_with_dis(&mut self, b: &Board, ply: u32) -> (i32, i32) {
+        let prof = eval_profile_on();
+        let t0 = if prof { prof_ticks() } else { 0 };
         self.work_add(|w| w.ec_lookups += 1);
-        if let Some(v) = self.ec2_get(b) {
+        let hit = self.ec2_get(b);
+        let t1 = if prof { prof_ticks() } else { 0 };
+        if let Some(v) = hit {
             self.work_add(|w| w.ec_hits += 1);
+            if prof {
+                prof_add(0, t1 - t0);
+            }
             return unpack_eval_dis(v);
         }
-        let (eval, dis) = self.leaf_eval_raw_with_dis(b);
+        if prof {
+            prof_add(0, t1 - t0);
+        }
+        let (eval, dis) = self.leaf_eval_raw_with_dis(b, ply);
+        let t2 = if prof { prof_ticks() } else { 0 };
         self.ec2_put(b, pack_eval_dis(eval, dis));
+        if prof {
+            prof_add(7, prof_ticks() - t2);
+        }
         (eval, dis)
     }
 
     #[inline]
-    pub(super) fn leaf_eval_raw_with_dis(&self, b: &Board) -> (i32, i32) {
+    pub(super) fn leaf_eval_raw_with_dis(&mut self, b: &Board, ply: u32) -> (i32, i32) {
         self.work_add(|w| {
             if self.nnue.is_some() {
                 w.big_evals += 1;
@@ -283,11 +370,32 @@ impl<'a> Searcher<'a> {
                 w.hand_evals += 1;
             }
         });
-        match self.nnue {
-            Some(nn) if nn.v2 => nn.eval_with_dis(b, evaluate(b, self.tuple, self.tup_native)),
-            Some(nn) => nn.eval_with_dis(b, 0),
-            None => (evaluate(b, self.tuple, self.tup_native), 0),
+        let r = if self.t5a_incr_on {
+            let nn = self.nnue;
+            match nn {
+                Some(nn) => match nn.eval_t5a_incr(&mut self.t5a_stack, ply as usize, b) {
+                    Some(v) => v,
+                    None => {
+                        if nn.v2 {
+                            nn.eval_with_dis(b, evaluate(b, self.tuple, self.tup_native))
+                        } else {
+                            nn.eval_with_dis(b, 0)
+                        }
+                    }
+                },
+                None => (evaluate(b, self.tuple, self.tup_native), 0),
+            }
+        } else {
+            match self.nnue {
+                Some(nn) if nn.v2 => nn.eval_with_dis(b, evaluate(b, self.tuple, self.tup_native)),
+                Some(nn) => nn.eval_with_dis(b, 0),
+                None => (evaluate(b, self.tuple, self.tup_native), 0),
+            }
+        };
+        if eval_trace_on() {
+            EVAL_TRACE.with(|t| t.borrow_mut().push((b.occ[0], b.occ[1], b.turn, ply, r.0, r.1)));
         }
+        r
     }
 
     pub fn set_safety_ms(&mut self, ms: f64) {

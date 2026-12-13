@@ -1,12 +1,12 @@
 //! exp/nnue: float32 inference of the net trained by training/train_nnue.py (features = crate::nnfeat).
 //! Correctness first: plain f32 (auto-vectorised under x86-64-v3); int16/int8 quantisation comes after the net is
 //! proven by games. Layout must match training/export_nnue.py:
-//!   magic "TNN1", then u32 LE: num_feats, width, l1, l2, buckets, groups mask; then f32 LE arrays in this order:
-//!   ft[num_feats][width], ftb[width], psqt[num_feats][buckets], l1_w[buckets*l1][2*width], l1_b[buckets*l1],
-//!   l2_w[buckets*l2][l1], l2_b[buckets*l2], out_w[buckets][l2], out_b[buckets].
+//!   magic "TNN1", then u32 LE: num_feats, width, l1, l2, nets, groups mask; then f32 LE arrays in this order:
+//!   ft[num_feats][width], ftb[width], psqt[num_feats][nets], l1_w[nets*l1][2*width], l1_b[nets*l1],
+//!   l2_w[nets*l2][l1], l2_b[nets*l2], out_w[nets][l2], out_b[nets].
 //!   magic "TNN2" (v2, D65): the same header plus u32 pairwise flag; arrays as above except
-//!   l1_w[buckets*l1][din] (din = width if pairwise else 2*width), out_w[buckets][l1 + l2] (the output reads both
-//!   hidden layers), then s57w[buckets]: the S57 tuple eval (cp / 400, side to move) times s57w[bucket] is added.
+//!   l1_w[nets*l1][din] (din = width if pairwise else 2*width), out_w[nets][l1 + l2] (the output reads both
+//!   hidden layers), then s57w[nets]: the S57 tuple eval (cp / 400, side to move) times s57w[net] is added.
 //! Output: cp from the side to move's view = 400 * y (training: win prob = sigmoid(y)).
 
 use crate::board::Board;
@@ -132,7 +132,7 @@ pub struct Nnue {
     pub width: usize,
     pub l1: usize,
     pub l2: usize,
-    pub buckets: usize,
+    pub nets: usize,
     pub groups: u32,
     /// v2 (TNN2): pairwise product, output over both hidden layers, S57 skip term.
     pub v2: bool,
@@ -153,14 +153,14 @@ pub struct Nnue {
     dis_b: Vec<f32>,
     ftq: Aligned<i16>,
     ftbq: Vec<i16>,
-    /// bias + the three always-active G6 rows pre-summed for every (phase, bucket, bucket, parity) key (1,600 rows):
+    /// bias + the three always-active G6 rows pre-summed for every (phase, net, net, parity) key (1,600 rows):
     /// wrapping i16 adds commute, so starting the accumulator from this row is bit-identical and saves two row loads
     g6tab: Option<Aligned<i16>>,
-    /// l1 weights transposed per bucket: [bucket][din][l1] (one contiguous l1 column per input, for sparse L1)
+    /// l1 weights transposed per net: [net][din][l1] (one contiguous l1 column per input, for sparse L1)
     l1_wt: Aligned<f32>,
-    /// l2 weights transposed per bucket: [bucket][l1 input][l2 output] (so 8 outputs can be summed side by side)
+    /// l2 weights transposed per net: [net][l1 input][l2 output] (so 8 outputs can be summed side by side)
     l2_wt: Aligned<f32>,
-    /// psqt transposed: [bucket][feature] (one bucket's column is contiguous: ~105 KB, stays in L2)
+    /// psqt transposed: [net][feature] (one net's column is contiguous: ~105 KB, stays in L2)
     psqt_t: Aligned<f32>,
     /// v5 (`T5A1` / `T5B1`): stateless L2-hot 3x3 BorderD4 NNUE (if present, handles forward/eval).
     tnn5: Option<crate::tnn5::Tnn5>,
@@ -201,7 +201,7 @@ impl Nnue {
                 width: t5.width(),
                 l1: t5.l1(),
                 l2: t5.l2(),
-                buckets: t5.buckets(),
+                nets: t5.nets(),
                 groups: nnfeat::ALL_GROUPS,
                 v2: false,
                 pairwise: false,
@@ -234,7 +234,7 @@ impl Nnue {
             return Err(bad("not a TNN1/TNN2 file"));
         }
         let u = |i: usize| u32::from_le_bytes(d[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
-        let (num_feats, width, l1, l2, buckets, groups) =
+        let (num_feats, width, l1, l2, nets, groups) =
             (u(0), u(1), u(2), u(3), u(4), u(5) as u32);
         let pairwise = (v2 || has_dis) && u(6) != 0;
         if num_feats != nnfeat::NUM_FEATS {
@@ -258,16 +258,16 @@ impl Nnue {
             fingerprint: crate::config::fingerprint(d),
             ft: take(num_feats * width),
             ftb: take(width),
-            psqt: take(num_feats * buckets),
-            l1_w: take(buckets * l1 * din),
-            l1_b: take(buckets * l1),
-            l2_w: take(buckets * l2 * l1),
-            l2_b: take(buckets * l2),
-            out_w: take(buckets * out_in),
-            out_b: take(buckets),
-            s57w: if v2 { take(buckets) } else { Vec::new() },
-            dis_w: if has_dis { take(buckets * (l1 + l2)) } else { Vec::new() },
-            dis_b: if has_dis { take(buckets) } else { Vec::new() },
+            psqt: take(num_feats * nets),
+            l1_w: take(nets * l1 * din),
+            l1_b: take(nets * l1),
+            l2_w: take(nets * l2 * l1),
+            l2_b: take(nets * l2),
+            out_w: take(nets * out_in),
+            out_b: take(nets),
+            s57w: if v2 { take(nets) } else { Vec::new() },
+            dis_w: if has_dis { take(nets * (l1 + l2)) } else { Vec::new() },
+            dis_b: if has_dis { take(nets) } else { Vec::new() },
             ftq: Aligned::empty(),
             ftbq: Vec::new(),
             g6tab: None,
@@ -279,7 +279,7 @@ impl Nnue {
             width,
             l1,
             l2,
-            buckets,
+            nets,
             groups,
             v2,
             pairwise,
@@ -339,8 +339,8 @@ impl Nnue {
         } else {
             2 * net.width
         };
-        let mut t = vec![0f32; net.buckets * din * net.l1];
-        for bk in 0..net.buckets {
+        let mut t = vec![0f32; net.nets * din * net.l1];
+        for bk in 0..net.nets {
             for j in 0..net.l1 {
                 for i in 0..din {
                     t[(bk * din + i) * net.l1 + j] = net.l1_w[(bk * net.l1 + j) * din + i];
@@ -348,8 +348,8 @@ impl Nnue {
             }
         }
         net.l1_wt = Aligned::from_vec(t);
-        let mut t2 = vec![0f32; net.buckets * net.l1 * net.l2];
-        for bk in 0..net.buckets {
+        let mut t2 = vec![0f32; net.nets * net.l1 * net.l2];
+        for bk in 0..net.nets {
             for j in 0..net.l2 {
                 for k in 0..net.l1 {
                     t2[(bk * net.l1 + k) * net.l2 + j] = net.l2_w[(bk * net.l2 + j) * net.l1 + k];
@@ -357,10 +357,10 @@ impl Nnue {
             }
         }
         net.l2_wt = Aligned::from_vec(t2);
-        let mut pt = vec![0f32; net.buckets * net.num_feats];
+        let mut pt = vec![0f32; net.nets * net.num_feats];
         for f in 0..net.num_feats {
-            for bk in 0..net.buckets {
-                pt[bk * net.num_feats + f] = net.psqt[f * net.buckets + bk];
+            for bk in 0..net.nets {
+                pt[bk * net.num_feats + f] = net.psqt[f * net.nets + bk];
             }
         }
         net.psqt_t = Aligned::from_vec(pt);
@@ -371,6 +371,30 @@ impl Nnue {
     /// QA rounding of the first layer (measured by `nneval`).
     /// Automatically dispatches to 512-bit AVX-512 (`vpaddw zmm`, 8 ops per 256-wide row) on AVX-512 hosts
     /// (such as Botzone's Xeon/EPYC servers) and 256-bit AVX-2 (`vpaddw ymm`, 16 ops per 256-wide row) on AVX-2 PCs.
+    /// T5C whole-net residency: preload the nets this search is expected to reach
+    /// (root empties minus expected depth, the optimistic all-clone bound) and evict
+    /// nets above the root net (empty counts only shrink, so those can never be
+    /// evaluated again). Nets deeper than the estimate stream in lazily on first use.
+    /// No-op for non-T5C nets.
+    pub fn ensure_nets_for(&self, root_empties: usize, max_depth: u8) {
+        if let Some(crate::tnn5::Tnn5::TrackC(c)) = self.tnn5.as_ref() {
+            let depth_est = if max_depth == 0 || max_depth == u8::MAX { 24 } else { max_depth as usize };
+            let lo_e = root_empties.saturating_sub(depth_est);
+            let lo = c.net_of(lo_e);
+            let hi = c.net_of(root_empties);
+            c.ensure_range(lo, hi);
+            c.evict_outside(lo, hi);
+        }
+    }
+
+    /// Resident T5C nets as (indices, approximate bytes); empty for non-T5C nets.
+    pub fn resident_nets_info(&self) -> (Vec<usize>, usize) {
+        match self.tnn5.as_ref() {
+            Some(crate::tnn5::Tnn5::TrackC(c)) => (c.resident_nets(), c.resident_bytes()),
+            _ => (Vec::new(), 0),
+        }
+    }
+
     pub fn forward(&self, b: &Board, s57: f32) -> f32 {
         self.forward_with_dis(b, s57).0
     }
@@ -412,8 +436,8 @@ impl Nnue {
         let (nu, nt) = nnfeat::both_into(b, self.groups, &mut us, &mut them);
         let w = self.width;
         let empties = b.empty().count_ones() as usize;
-        let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
-        let pst = &self.psqt_t[bucket * self.num_feats..(bucket + 1) * self.num_feats];
+        let net = (empties * self.nets / 50).min(self.nets - 1);
+        let pst = &self.psqt_t[net * self.num_feats..(net + 1) * self.num_feats];
         // both halves live back to back in one uninitialised scratch (every lane is written by ft_sum before it is read):
         // no 4 KB zero-fill per eval and half the stack lines touched
         let mut acc_buf = std::mem::MaybeUninit::<[i16; 2 * MAX_W]>::uninit();
@@ -451,7 +475,7 @@ impl Nnue {
             p1 += pst[f as usize];
         }
         let ps = [p0, p1];
-        self.head_with_dis::<SIMD>(acc, bucket, ps, s57)
+        self.head_with_dis::<SIMD>(acc, net, ps, s57)
     }
 
     /// a = bias + sum of the active rows (wrapping i16, so any order is bit-identical). The accumulator is kept in
@@ -627,6 +651,9 @@ impl Nnue {
     }
 
     pub fn bench_ft(&self, b: &Board) -> i32 {
+        if self.tnn5.is_some() {
+            return 0; // TNN5 has no feature-transformer accumulator to time
+        }
         #[cfg(target_arch = "x86_64")]
         match simd_tier() {
             SimdTier::Avx512 => return unsafe { self.bench_ft_avx512(b) },
@@ -653,8 +680,8 @@ impl Nnue {
         let (us, nu, them, nt) = nnfeat::both(b, self.groups);
         let w = self.width;
         let empties = b.empty().count_ones() as usize;
-        let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
-        let pst = &self.psqt_t[bucket * self.num_feats..(bucket + 1) * self.num_feats];
+        let net = (empties * self.nets / 50).min(self.nets - 1);
+        let pst = &self.psqt_t[net * self.num_feats..(net + 1) * self.num_feats];
         let mut acc = [[0i16; MAX_W]; 2];
         let mut ps = [0f32; 2];
         for (half, (idx, n)) in [(&us, nu), (&them, nt)].into_iter().enumerate() {
@@ -671,15 +698,15 @@ impl Nnue {
     /// Everything after the feature transformer: int16 accumulators -> activations -> sparse L1 -> L2 -> output.
     /// Activations are computed on the fly (no zeroed scratch array); arithmetic and order are exactly as before.
     #[inline(always)]
-    fn head_with_dis<const SIMD: u8>(&self, acc: &[i16], bucket: usize, ps: [f32; 2], s57: f32) -> (f32, i32) {
+    fn head_with_dis<const SIMD: u8>(&self, acc: &[i16], net: usize, ps: [f32; 2], s57: f32) -> (f32, i32) {
         let w = self.width;
         let inv = 1.0 / QA as f32;
         let qa = QA as i16;
         let l1 = self.l1;
         let mut h1 = [0f32; MAX_H];
-        h1[..l1].copy_from_slice(&self.l1_b[bucket * l1..(bucket + 1) * l1]);
+        h1[..l1].copy_from_slice(&self.l1_b[net * l1..(net + 1) * l1]);
         let din = if self.pairwise { w } else { 2 * w };
-        let base = bucket * din * l1;
+        let base = net * din * l1;
         // nonzero inputs collected branch-free (no mispredicts on the ~86% zeros), then summed in ascending input order:
         // exactly the terms and order of the plain sparse loop, so the result is bit-identical
         let mut nz_buf = std::mem::MaybeUninit::<[u16; 2 * MAX_W + 8]>::uninit();
@@ -791,7 +818,7 @@ impl Nnue {
         if l2 % 8 == 0 {
             // 8 outputs at a time: every lane is the same sequential sum over the l1 inputs (mul, then add, in input
             // order) as the plain per-output dot product, so the result is bit-identical; only the latency chains overlap
-            let wt = &self.l2_wt[bucket * l1 * l2..(bucket + 1) * l1 * l2];
+            let wt = &self.l2_wt[net * l1 * l2..(net + 1) * l1 * l2];
             for j0 in (0..l2).step_by(8) {
                 let mut s = [-0.0f32; 8];
                 for k in 0..l1 {
@@ -802,12 +829,12 @@ impl Nnue {
                     }
                 }
                 for l in 0..8 {
-                    h2[j0 + l] = (s[l] + self.l2_b[bucket * l2 + j0 + l]).clamp(0.0, 1.0);
+                    h2[j0 + l] = (s[l] + self.l2_b[net * l2 + j0 + l]).clamp(0.0, 1.0);
                 }
             }
         } else {
             for (j, h) in h2[..l2].iter_mut().enumerate() {
-                let r = bucket * l2 + j;
+                let r = net * l2 + j;
                 let row = &self.l2_w[r * l1..(r + 1) * l1];
                 let s: f32 = row.iter().zip(&h1[..l1]).map(|(a, b)| a * b).sum();
                 *h = (s + self.l2_b[r]).clamp(0.0, 1.0);
@@ -815,22 +842,22 @@ impl Nnue {
         }
         let o = if self.v2 {
             let k = l1 + l2;
-            let row = &self.out_w[bucket * k..(bucket + 1) * k];
+            let row = &self.out_w[net * k..(net + 1) * k];
             let s1: f32 = row[..l1].iter().zip(&h1[..l1]).map(|(a, b)| a * b).sum();
             let s2: f32 = row[l1..].iter().zip(&h2[..l2]).map(|(a, b)| a * b).sum();
-            s1 + s2 + self.out_b[bucket] + self.s57w[bucket] * s57
+            s1 + s2 + self.out_b[net] + self.s57w[net] * s57
         } else {
-            let row = &self.out_w[bucket * l2..(bucket + 1) * l2];
-            row.iter().zip(&h2[..l2]).map(|(a, b)| a * b).sum::<f32>() + self.out_b[bucket]
+            let row = &self.out_w[net * l2..(net + 1) * l2];
+            row.iter().zip(&h2[..l2]).map(|(a, b)| a * b).sum::<f32>() + self.out_b[net]
         };
         let eval_logit = o + 0.5 * (ps[0] - ps[1]);
         let dis_cp = if self.has_dis {
             let (l1, l2) = (self.l1, self.l2);
             let k = l1 + l2;
-            let dis_row = &self.dis_w[bucket * k..(bucket + 1) * k];
+            let dis_row = &self.dis_w[net * k..(net + 1) * k];
             let d1: f32 = dis_row[..l1].iter().zip(&h1[..l1]).map(|(a, b)| a * b).sum();
             let d2: f32 = dis_row[l1..].iter().zip(&h2[..l2]).map(|(a, b)| a * b).sum();
-            ((400.0f32 * (d1 + d2 + self.dis_b[bucket]).max(0.0f32)).round() as i32).clamp(0, 30000)
+            ((400.0f32 * (d1 + d2 + self.dis_b[net]).max(0.0f32)).round() as i32).clamp(0, 30000)
         } else {
             0
         };
@@ -1009,7 +1036,7 @@ impl Nnue {
         let mut acc = vec![0f32; 2 * w];
         let mut ps = [0f32; 2];
         let empties = b.empty().count_ones() as usize;
-        let bucket = (empties * self.buckets / 50).min(self.buckets - 1);
+        let net = (empties * self.nets / 50).min(self.nets - 1);
         for (half, (idx, n)) in [(&us, nu), (&them, nt)].into_iter().enumerate() {
             let a = &mut acc[half * w..(half + 1) * w];
             a.copy_from_slice(&self.ftb);
@@ -1018,7 +1045,7 @@ impl Nnue {
                 for (x, r) in a.iter_mut().zip(row) {
                     *x += *r;
                 }
-                ps[half] += self.psqt[f as usize * self.buckets + bucket];
+                ps[half] += self.psqt[f as usize * self.nets + net];
             }
             for x in a.iter_mut() {
                 *x = x.clamp(0.0, 1.0);
@@ -1041,27 +1068,27 @@ impl Nnue {
         let din = x.len();
         let mut h1 = vec![0f32; self.l1];
         for (j, h) in h1.iter_mut().enumerate() {
-            let r = bucket * self.l1 + j;
+            let r = net * self.l1 + j;
             let row = &self.l1_w[r * din..(r + 1) * din];
             let s: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
             *h = (s + self.l1_b[r]).clamp(0.0, 1.0);
         }
         let mut h2 = vec![0f32; self.l2];
         for (j, h) in h2.iter_mut().enumerate() {
-            let r = bucket * self.l2 + j;
+            let r = net * self.l2 + j;
             let row = &self.l2_w[r * self.l1..(r + 1) * self.l1];
             let s: f32 = row.iter().zip(&h1).map(|(a, b)| a * b).sum();
             *h = (s + self.l2_b[r]).clamp(0.0, 1.0);
         }
         let o = if self.v2 {
             let k = self.l1 + self.l2;
-            let row = &self.out_w[bucket * k..(bucket + 1) * k];
+            let row = &self.out_w[net * k..(net + 1) * k];
             let s1: f32 = row[..self.l1].iter().zip(&h1).map(|(a, b)| a * b).sum();
             let s2: f32 = row[self.l1..].iter().zip(&h2).map(|(a, b)| a * b).sum();
-            s1 + s2 + self.out_b[bucket] + self.s57w[bucket] * s57
+            s1 + s2 + self.out_b[net] + self.s57w[net] * s57
         } else {
-            let row = &self.out_w[bucket * self.l2..(bucket + 1) * self.l2];
-            row.iter().zip(&h2).map(|(a, b)| a * b).sum::<f32>() + self.out_b[bucket]
+            let row = &self.out_w[net * self.l2..(net + 1) * self.l2];
+            row.iter().zip(&h2).map(|(a, b)| a * b).sum::<f32>() + self.out_b[net]
         };
         o + 0.5 * (ps[0] - ps[1])
     }
@@ -1085,6 +1112,19 @@ impl Nnue {
         (400.0 * self.forward(b, s57_cp as f32 / 400.0))
             .round()
             .clamp(-30000.0, 30000.0) as i32
+    }
+
+    /// Lazy incremental TrackA (T5A1) eval over a per-ply state stack (bench/search
+    /// integration, env-gated by callers). Returns None for non-TrackA nets.
+    /// Bit-exact vs stateless TrackA int eval (integer accumulator + identical head).
+    pub fn eval_t5a_incr(&self, stack: &mut [Option<crate::tnn5::T5aIncrState>], ply: usize, b: &Board) -> Option<(i32, i32)> {
+        match self.tnn5.as_ref()? {
+            crate::tnn5::Tnn5::TrackA(a) => {
+                let (logit, dis) = a.eval_incr_into(stack, ply, b);
+                Some(((400.0 * logit).round().clamp(-30000.0, 30000.0) as i32, dis))
+            }
+            _ => None,
+        }
     }
 
     /// Fast path returning both (eval_cp, dis_cp).

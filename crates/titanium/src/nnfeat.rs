@@ -24,7 +24,7 @@
 //!    G6_PAR_OFF + phase * 2 + (empties & 1). phase = empties / 7 (0..7).
 //! (G4 = 8-cell pattern pairs stays OUTSIDE the accumulator: the existing tuple net as a linear skip path.)
 
-use crate::board::{dist_union, jump_union, reach_union, Board, FILE_A, FILE_G, FULL, RING1, RING2, SQUARES};
+use crate::board::{dist_union, jump_union, reach_union, Board, FILE_A, FILE_B, FILE_F, FILE_G, FULL, RING1, RING2, SQUARES};
 
 pub const G1: u32 = 1;
 pub const G2: u32 = 2;
@@ -49,6 +49,268 @@ pub const MAX_ACTIVE: usize = 49 + 24 + 49 + 49 + 3;
 pub const DELTA_BINS: usize = 25;
 pub const GLOBAL_K: usize = 6;
 
+/// T5B2 global features: the original 6, plus per-region empty-territory counts
+/// (own-safe / opp-safe / contested / dead empties in the 4 pool groups), jump-only
+/// empties per side (distance-2 reachable but not clone-reachable), and flip
+/// potential per side (sum over clone-reachable empties of enemy neighbours a clone
+/// there would flip). All mover-relative: own = side to move, so an empty's value
+/// flips sign with perspective exactly as it should.
+pub const GLOBAL_K2: usize = 26;
+pub const GLOBAL_DIV2: [f64; GLOBAL_K2] = [
+    49.0, 49.0, 12.0, 25.0, 40.0, 17.0, // original 6 (same order/divisors as GLOBAL_K)
+    49.0, 49.0, 49.0, 49.0, // own_safe per region
+    49.0, 49.0, 49.0, 49.0, // opp_safe per region
+    49.0, 49.0, 49.0, 49.0, // contested per region
+    49.0, 49.0, 49.0, 49.0, // dead per region
+    392.0, 392.0, // jump flip value own/opp (sum of 2*flips over jump-only empties)
+    392.0, 392.0, // marginal flip value: mover-reachable sum(1+2*flips) / opponent-only sum(1+2*flips)
+];
+
+fn pool_region_masks() -> &'static [u64; 4] {
+    static MASKS: std::sync::OnceLock<[u64; 4]> = std::sync::OnceLock::new();
+    MASKS.get_or_init(|| {
+        let tab = crate::pat3::tables();
+        let mut m = [0u64; 4];
+        for sq in 0..SQUARES {
+            m[tab.sq_pool_group[sq] as usize] |= 1u64 << sq;
+        }
+        m
+    })
+}
+
+/// Weighted sum of per-square neighbour counts over a mask, from victim planes:
+/// sum_{e in mask} popcount(opp-neighbours of e) via bit planes (2^k weights).
+#[inline(always)]
+fn masked_neighbor_sum(mask: u64, planes: &[u64; 4]) -> i32 {
+    (mask & planes[0]).count_ones() as i32
+        + 2 * (mask & planes[1]).count_ones() as i32
+        + 4 * (mask & planes[2]).count_ones() as i32
+        + 8 * (mask & planes[3]).count_ones() as i32
+}
+
+/// 26 global features (see GLOBAL_K2), mover-relative, raw integer counts.
+/// First 6 entries are identical to `global_features_int`.
+/// Entries 22-25 are *marginal* empty values, biased to the side to move:
+/// a clone-reachable empty is worth `1 + 2*flips` to the mover (material swing);
+/// contested empties count only at mover value (mover claims them first);
+/// opponent-only empties count at opponent value (liability); dead empties
+/// (neither reaches) carry no liability. Jump-only empties carry `2*flips`
+/// (no new stone, and the vacated origin hole is priced in by the net).
+#[inline(always)]
+pub fn global_features_int28(b: &Board) -> (usize, usize, [i32; GLOBAL_K2]) {
+    let own = b.occ[b.turn as usize];
+    let opp = b.occ[(b.turn ^ 1) as usize];
+    let empty = b.empty();
+    let own_cnt = own.count_ones() as i32;
+    let opp_cnt = opp.count_ones() as i32;
+    let delta = own_cnt - opp_cnt;
+    let db_us = delta_bin(delta);
+    let db_them = (DELTA_BINS - 1) - db_us;
+    let ro = box1(own) & empty; // empties the mover can clone into (Chebyshev 1)
+    let rp = box1(opp) & empty; // empties the opponent can clone into
+    // reach_diff keeps the legacy definition (clone+jump reachable) for graft parity.
+    let reach_diff = (reach_union(own) & empty).count_ones() as i32 - (reach_union(opp) & empty).count_ones() as i32;
+    let mob_diff = legal_move_count(own, empty) - legal_move_count(opp, empty);
+    let max_gain = max_1ply_gain(own, opp, empty);
+    let rg = pool_region_masks();
+    let own_safe = ro & !rp;
+    let opp_safe = rp & !ro;
+    let contested = ro & rp;
+    let dead = empty & !ro & !rp;
+    let planes_opp = victim_planes(opp);
+    let planes_own = victim_planes(own);
+    let jo = jump_union(own) & empty & !ro;
+    let jp = jump_union(opp) & empty & !rp;
+    let jump_own = 2 * masked_neighbor_sum(jo, &planes_opp);
+    let jump_opp = 2 * masked_neighbor_sum(jp, &planes_own);
+    // Marginal flip value, mover-biased: contested empties counted at mover value only.
+    let flip_own = ro.count_ones() as i32 + 2 * masked_neighbor_sum(ro, &planes_opp);
+    let opp_only = rp & !ro;
+    let flip_opp = opp_only.count_ones() as i32 + 2 * masked_neighbor_sum(opp_only, &planes_own);
+    let mut out = [0i32; GLOBAL_K2];
+    out[..6].copy_from_slice(&[own_cnt, opp_cnt, delta, reach_diff, mob_diff, max_gain]);
+    for r in 0..4 {
+        out[6 + r] = (own_safe & rg[r]).count_ones() as i32;
+        out[10 + r] = (opp_safe & rg[r]).count_ones() as i32;
+        out[14 + r] = (contested & rg[r]).count_ones() as i32;
+        out[18 + r] = (dead & rg[r]).count_ones() as i32;
+    }
+    out[22] = jump_own;
+    out[23] = jump_opp;
+    out[24] = flip_own;
+    out[25] = flip_opp;
+    (db_us, db_them, out)
+}
+
+/// Squares whose occupancy/color differs between two boards (origin + destination +
+/// every flipped stone in one mask: flips toggle both colour planes).
+#[inline(always)]
+pub fn changed_mask(a: &Board, b: &Board) -> u64 {
+    (a.occ[0] ^ b.occ[0]) | (a.occ[1] ^ b.occ[1])
+}
+
+/// One-step Chebyshev flood of a changed mask: exactly the squares whose 3x3 tuple
+/// contains a changed square — the precise set whose pattern id can change.
+#[inline(always)]
+pub fn dirty_mask(changed: u64) -> u64 {
+    crate::board::box1(changed)
+}
+
+/// T5B3 globals: the 26 above plus 4 pure reachable-destination counts
+/// (unique destinations per mode/side — no per-source duplicate counting):
+/// [26]=friendly clone dests, [27]=friendly jump dests,
+/// [28]=enemy clone dests, [29]=enemy jump dests. All mover-relative.
+pub const GLOBAL_K3: usize = 30;
+pub const GLOBAL_DIV3: [f64; GLOBAL_K3] = [
+    49.0, 49.0, 12.0, 25.0, 40.0, 17.0,
+    49.0, 49.0, 49.0, 49.0,
+    49.0, 49.0, 49.0, 49.0,
+    49.0, 49.0, 49.0, 49.0,
+    49.0, 49.0, 49.0, 49.0,
+    392.0, 392.0,
+    392.0, 392.0,
+    49.0, 49.0, 49.0, 49.0,
+];
+
+/// 30 global features (see GLOBAL_K3), mover-relative raw counts.
+/// First 26 entries identical to `global_features_int28`.
+#[inline(always)]
+pub fn global_features_int30(b: &Board) -> (usize, usize, [i32; GLOBAL_K3]) {
+    let (db_us, db_them, g26) = global_features_int28(b);
+    let own = b.occ[b.turn as usize];
+    let opp = b.occ[(b.turn ^ 1) as usize];
+    let empty = b.empty();
+    let mut out = [0i32; GLOBAL_K3];
+    out[..26].copy_from_slice(&g26);
+    out[26] = (crate::board::box1(own) & empty).count_ones() as i32;
+    out[27] = (jump_union(own) & empty).count_ones() as i32;
+    out[28] = (crate::board::box1(opp) & empty).count_ones() as i32;
+    out[29] = (jump_union(opp) & empty).count_ones() as i32;
+    (db_us, db_them, out)
+}
+
+/// Dual-capture aggregates (ablation candidates, mover-relative). Per empty
+/// square: fm = opp stones adjacent (flips if mover clones in), fo = own
+/// stones adjacent (flips if opponent clones in). Returns:
+/// [0] threat_max  = max fo over opponent-clone-reachable empties (opp's best
+///     immediate clone capture next turn)
+/// [1] threat_sum  = Σ_{opp-reachable} max(0, fo − fm) (net danger mass)
+/// [2] strong_sum  = Σ_{mover-reachable} max(0, fm − fo) (net opportunity mass)
+/// [3] vol_sum     = Σ_{contested} min(fm, fo) (both sides can capture there)
+/// [4] weak_ge2    = #{opp-reachable: fo ≥ 2 ∧ fo > fm} (overload squares)
+#[inline]
+pub fn dual_capture(b: &Board) -> [i32; 5] {
+    let own = b.occ[b.turn as usize];
+    let opp = b.occ[(b.turn ^ 1) as usize];
+    let empty = b.empty();
+    let rm = crate::board::box1(own) & empty;
+    let ro = crate::board::box1(opp) & empty;
+    let po = victim_planes(opp);
+    let pw = victim_planes(own);
+    let cnt = |p: &[u64; 4], sq: u32| -> i32 {
+        ((p[0] >> sq) & 1) as i32
+            + 2 * ((p[1] >> sq) & 1) as i32
+            + 4 * ((p[2] >> sq) & 1) as i32
+            + 8 * ((p[3] >> sq) & 1) as i32
+    };
+    let (mut threat_max, mut threat_sum, mut strong_sum, mut vol_sum, mut weak_ge2) =
+        (0i32, 0i32, 0i32, 0i32, 0i32);
+    let mut left = empty;
+    while left != 0 {
+        let sq = left.trailing_zeros();
+        left &= left - 1;
+        let bit = 1u64 << sq;
+        let fm = cnt(&po, sq);
+        let fo = cnt(&pw, sq);
+        if ro & bit != 0 {
+            threat_max = threat_max.max(fo);
+            threat_sum += (fo - fm).max(0);
+            if fo >= 2 && fo > fm {
+                weak_ge2 += 1;
+            }
+        }
+        if rm & bit != 0 {
+            strong_sum += (fm - fo).max(0);
+        }
+        if rm & ro & bit != 0 {
+            vol_sum += fm.min(fo);
+        }
+    }
+    [threat_max, threat_sum, strong_sum, vol_sum, weak_ge2]
+}
+
+/// Enclosure via border flood (ablation candidates, NOT mover-relative —
+/// absolute empty-region structure). Flood seeds are empty border squares;
+/// the flood spreads by king moves through empties only. Enclosed empties
+/// cannot be reached by clones from outside (jumps can still leap in —
+/// enclosure here measures clone-access only). Returns:
+/// [0] enclosed_count, [1] enclosed king-components, [2] largest component.
+#[inline]
+pub fn enclosure(b: &Board) -> [i32; 3] {
+    let empty = b.empty();
+    let border: u64 = {
+        let mut m = 0u64;
+        let mut s = 0u32;
+        while s < 49 {
+            let r = s / 7;
+            let c = s % 7;
+            if r == 0 || r == 6 || c == 0 || c == 6 {
+                m |= 1u64 << s;
+            }
+            s += 1;
+        }
+        m
+    };
+    let mut flood = empty & border;
+    loop {
+        let next = flood | (crate::board::box1(flood) & empty);
+        if next == flood {
+            break;
+        }
+        flood = next;
+    }
+    let enclosed = empty & !flood;
+    let (mut regions, mut largest) = (0i32, 0i32);
+    let mut left = enclosed;
+    while left != 0 {
+        let seed = left & left.wrapping_neg();
+        let mut comp = seed;
+        loop {
+            let next = comp | (crate::board::box1(comp) & enclosed);
+            if next == comp {
+                break;
+            }
+            comp = next;
+        }
+        regions += 1;
+        largest = largest.max(comp.count_ones() as i32);
+        left &= !comp;
+    }
+    [enclosed.count_ones() as i32, regions, largest]
+}
+
+/// f32 version of the 26 globals, normalized by GLOBAL_DIV2.
+#[inline(always)]
+pub fn global_features28(b: &Board) -> (usize, usize, [f32; GLOBAL_K2]) {
+    let (db_us, db_them, gi) = global_features_int28(b);
+    let mut glob = [0.0f32; GLOBAL_K2];
+    for k in 0..GLOBAL_K2 {
+        glob[k] = gi[k] as f32 / GLOBAL_DIV2[k] as f32;
+    }
+    (db_us, db_them, glob)
+}
+
+/// f32 version of the 30 globals, normalized by GLOBAL_DIV3.
+#[inline(always)]
+pub fn global_features30(b: &Board) -> (usize, usize, [f32; GLOBAL_K3]) {
+    let (db_us, db_them, gi) = global_features_int30(b);
+    let mut glob = [0.0f32; GLOBAL_K3];
+    for k in 0..GLOBAL_K3 {
+        glob[k] = gi[k] as f32 / GLOBAL_DIV3[k] as f32;
+    }
+    (db_us, db_them, glob)
+}
+
 #[inline(always)]
 pub fn delta_bin(d: i32) -> usize {
     (d.clamp(-12, 12) + 12) as usize
@@ -58,11 +320,27 @@ pub fn delta_bin(d: i32) -> usize {
 #[inline(always)]
 pub fn legal_move_count(stones: u64, empty: u64) -> i32 {
     let mut n = (dist_union(stones, 1) & empty).count_ones() as i32;
-    let mut s = stones;
-    while s != 0 {
-        let sq = s.trailing_zeros() as usize;
-        n += (RING2[sq] & empty).count_ones() as i32;
-        s &= s - 1;
+    // Per-source jump destinations via symmetry: sum over ring-2 offsets of
+    // popcount(shift(stones, offset) & empty) — no per-stone loop (bit-exact:
+    // pairs (s,e) with e in RING2[s] are counted once per offset either way).
+    const OFFS: [(i32, i32); 16] = [
+        (-2, -2), (-2, -1), (-2, 0), (-2, 1), (-2, 2),
+        (-1, -2), (-1, 2),
+        (0, -2), (0, 2),
+        (1, -2), (1, 2),
+        (2, -2), (2, -1), (2, 0), (2, 1), (2, 2),
+    ];
+    for &(dr, df) in &OFFS {
+        let xm = match df {
+            -2 => stones & !(FILE_A | FILE_B),
+            -1 => stones & !FILE_A,
+            0 => stones,
+            1 => stones & !FILE_G,
+            _ => stones & !(FILE_F | FILE_G),
+        };
+        let sh = dr * 7 + df;
+        let shifted = if sh >= 0 { xm << sh } else { xm >> (-sh) };
+        n += (shifted & empty).count_ones() as i32;
     }
     n
 }

@@ -30,12 +30,13 @@ impl Searcher<'_> {
         null_allowed: bool,
     ) -> i32 {
         self.entered += 1;
+        self.eval_ply = ply;
         if BZ {
             self.bz_ply[ply as usize].tainted = false;
         }
         if ply as usize >= MAX_PLY - 1 {
             self.heuristic_used = true;
-            return self.leaf_eval(b);
+            return self.leaf_eval(b, ply);
         }
         // Consume any parent-passed child eval first so early returns never leave it stale.
         let pre = std::mem::replace(&mut self.stack.pre_eval[ply as usize], i32::MIN);
@@ -135,7 +136,7 @@ impl Searcher<'_> {
             unpack_eval_dis(pre)
         } else {
             self.ec_imp = 1;
-            self.leaf_eval_with_dis(b)
+            self.leaf_eval_with_dis(b, ply)
         };
         let static_eval = raw;
         let prev2_eval = if ply >= 2 {
@@ -436,7 +437,7 @@ impl Searcher<'_> {
             };
             if self.stack.lists[ply as usize].is_empty() && skip_tt_mv == 0 {
                 self.heuristic_used = true;
-                let static_eval = self.leaf_eval(b);
+                let static_eval = self.leaf_eval(b, ply);
                 self.finish_node(b, alpha_orig, beta, static_eval, 0xFFFF, depth, ply);
                 return static_eval;
             }
@@ -718,6 +719,7 @@ impl Searcher<'_> {
                     best,
                     static_eval,
                     &mut sn_parent,
+                    ply,
                 ) else {
                     move_idx += 1;
                     continue;
@@ -855,6 +857,7 @@ impl Searcher<'_> {
         best: i32,
         static_eval: i32,
         sn_parent: &mut Option<crate::smallnet::Acc>,
+        ply: u32,
     ) -> Option<i32> {
         let mut cached_eval: Option<(i32, i32)> = None;
         let mut hand_cache: Option<i32> = None;
@@ -867,6 +870,8 @@ impl Searcher<'_> {
                 }
             });
             if cached_eval.is_none() {
+                let prof = super::eval_profile_on();
+                let t_sn0 = if prof { super::prof_ticks() } else { 0 };
                 let hand = evaluate(child, None, false);
                 self.work_add(|w| {
                     w.hand_evals += 1;
@@ -877,6 +882,10 @@ impl Searcher<'_> {
                 let sn = small_net();
                 let pa = sn_parent
                     .get_or_insert_with(|| sn.parent_acc(b.occ[bt], b.occ[1 - bt]));
+                if prof {
+                    super::prof_add(5, super::prof_ticks() - t_sn0);
+                }
+                let t_sn1 = if prof { super::prof_ticks() } else { 0 };
                 let lo = sn.child_bound(
                     pa,
                     b.occ[bt],
@@ -887,6 +896,9 @@ impl Searcher<'_> {
                     static_eval,
                     hand,
                 );
+                if prof {
+                    super::prof_add(6, super::prof_ticks() - t_sn1);
+                }
                 let sn_d1 = self.knobs[kbi].v[K_SN_D1];
                 let sn_pruned = if *new_depth == 1 && sn_d1 > 0 {
                     alpha.saturating_add(lo) >= sn_d1 - 100
@@ -922,12 +934,12 @@ impl Searcher<'_> {
                     nn.eval_with_dis(child, 0)
                 }
             } else {
-                self.leaf_eval_raw_with_dis(child)
+                self.leaf_eval_raw_with_dis(child, ply + 1)
             };
             self.ec2_put(child, pack_eval_dis(eval, dis));
             (eval, dis)
         } else {
-            self.leaf_eval_with_dis(child)
+            self.leaf_eval_with_dis(child, ply + 1)
         };
         let vol_credit = (child_dis * self.knobs[kbi].v[K_FUT_DIS]) >> 7;
         let shortfall = alpha.saturating_add(ce) - vol_credit;

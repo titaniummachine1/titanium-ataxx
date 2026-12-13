@@ -56,6 +56,30 @@ fn pat4(bb: u64, off: usize) -> usize {
     ((x & 3) | ((x >> 5) & 0b1100)) as usize
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_row_avx2(a: &mut Acc, r: &[i16]) {
+    use std::arch::x86_64::*;
+    for v in 0..W / 16 {
+        let av = _mm256_loadu_si256(a.as_ptr().add(v * 16) as *const __m256i);
+        let rv = _mm256_loadu_si256(r.as_ptr().add(v * 16) as *const __m256i);
+        _mm256_storeu_si256(a.as_mut_ptr().add(v * 16) as *mut __m256i, _mm256_add_epi16(av, rv));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn subadd_row_avx2(a: &mut Acc, old: &[i16], new: &[i16]) {
+    use std::arch::x86_64::*;
+    for v in 0..W / 16 {
+        let av = _mm256_loadu_si256(a.as_ptr().add(v * 16) as *const __m256i);
+        let ov = _mm256_loadu_si256(old.as_ptr().add(v * 16) as *const __m256i);
+        let nv = _mm256_loadu_si256(new.as_ptr().add(v * 16) as *const __m256i);
+        let r = _mm256_add_epi16(_mm256_sub_epi16(av, ov), nv);
+        _mm256_storeu_si256(a.as_mut_ptr().add(v * 16) as *mut __m256i, r);
+    }
+}
+
 impl SmallNet {
     /// The compiled-in net.
     pub fn builtin() -> SmallNet {
@@ -135,6 +159,14 @@ impl SmallNet {
     /// once per node from the parent's stones (`p_own` = the parent's side to move, `p_opp` the other side).
     pub fn parent_acc(&self, p_own: u64, p_opp: u64) -> Acc {
         let mut a = self.fb;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for w in 0..NWIN {
+                let r = self.row(w, p_opp, p_own);
+                unsafe { add_row_avx2(&mut a, r) };
+            }
+            return a;
+        }
         for w in 0..NWIN {
             let r = self.row(w, p_opp, p_own);
             for j in 0..W {
@@ -166,10 +198,19 @@ impl SmallNet {
             bb &= bb - 1;
         }
         let mut a = *parent;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
         while wm != 0 {
             let w = wm.trailing_zeros() as usize;
             wm &= wm - 1;
             let (old, new) = (self.row(w, p_opp, p_own), self.row(w, c_own, c_opp));
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { subadd_row_avx2(&mut a, old, new) };
+                continue;
+            }
             for j in 0..W {
                 a[j] = a[j].wrapping_sub(old[j]).wrapping_add(new[j]);
             }

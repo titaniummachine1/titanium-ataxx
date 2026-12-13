@@ -267,6 +267,48 @@ pub fn extract_49_border_d4(me: u64, opp: u64, out: &mut [u16; SQUARES]) {
 pub unsafe fn extract_49_border_d4_bmi2(me: u64, opp: u64, out: &mut [u16; SQUARES]) {
     use std::arch::x86_64::_pext_u64;
     let tab = tables();
+    // Single-phase (pext -> remap load per square). Interleaved A/B 2026-12-13
+    // (tnn5_extract_ab_bench): 77.4 ns vs 118.9 ns for the two-phase
+    // raws+remap-prefetch variant — the extra pass/prefetch issue cost more
+    // than the remap latency it hid. Two-phase reverted.
+    for &sq_u8 in &tab.interior_sqs {
+        let sq = sq_u8 as usize;
+        let mask = *tab.mask3.get_unchecked(sq);
+        let u = _pext_u64(me, mask) as usize;
+        let e = _pext_u64(opp, mask) as usize;
+        let raw = (*tab.pext_pow3_int.get_unchecked(u) + 2 * *tab.pext_pow3_int.get_unchecked(e)) as usize;
+        *out.get_unchecked_mut(sq) = *tab.d4_interior_remap.get_unchecked(raw);
+    }
+    for &(sq_u8, dir_u8) in &tab.edge_sqs {
+        let sq = sq_u8 as usize;
+        let dir = dir_u8 as usize;
+        let mask = *tab.mask3.get_unchecked(sq);
+        let u = _pext_u64(me, mask) as usize;
+        let e = _pext_u64(opp, mask) as usize;
+        let pt = tab.edge_pext_pow3.get_unchecked(dir);
+        let raw = (*pt.get_unchecked(u) + 2 * *pt.get_unchecked(e)) as usize;
+        *out.get_unchecked_mut(sq) = *tab.edge_canon_map.get_unchecked(raw);
+    }
+    for &(sq_u8, dir_u8) in &tab.corner_sqs {
+        let sq = sq_u8 as usize;
+        let dir = dir_u8 as usize;
+        let mask = *tab.mask3.get_unchecked(sq);
+        let u = _pext_u64(me, mask) as usize;
+        let e = _pext_u64(opp, mask) as usize;
+        let pt = tab.corner_pext_pow3.get_unchecked(dir);
+        let raw = (*pt.get_unchecked(u) + 2 * *pt.get_unchecked(e)) as usize;
+        *out.get_unchecked_mut(sq) = *tab.corner_canon_map.get_unchecked(raw);
+    }
+}
+
+/// Single-phase BMI2 extract (pext -> remap load per square, no raws buffer,
+/// no remap prefetch). A/B reference for `extract_49_border_d4_bmi2`;
+/// production dispatch still uses the two-phase version.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi2")]
+pub unsafe fn extract_49_border_d4_bmi2_single(me: u64, opp: u64, out: &mut [u16; SQUARES]) {
+    use std::arch::x86_64::_pext_u64;
+    let tab = tables();
     for &sq_u8 in &tab.interior_sqs {
         let sq = sq_u8 as usize;
         let mask = *tab.mask3.get_unchecked(sq);
@@ -340,6 +382,49 @@ pub fn extract_49_border_d4_scalar(me: u64, opp: u64, out: &mut [u16; SQUARES]) 
         let raw = (pt[u] + 2 * pt[e]) as usize;
         out[sq] = tab.corner_canon_map[raw];
     }
+}
+
+/// Absolute-color extraction: Empty=0, White=1, Black=2, independent of side to move.
+/// Numerically identical coding to the STM extractor called with (white, black) planes,
+/// so untouched squares keep the exact same pattern ID across plies (the precondition
+/// for incremental tuple updates; STM-relative ids flip 1<->2 everywhere every ply).
+#[inline]
+pub fn extract_49_absolute(white: u64, black: u64, out: &mut [u16; SQUARES]) {
+    extract_49_border_d4(white, black, out);
+}
+
+/// canonical_id -> canonical_id of the color-swapped (1<->2) pattern, per square class.
+/// Digit swap commutes with the D4/reflection canonicalizations, so this is well-defined.
+pub fn swap_color_table() -> &'static [u16; BORDER_D4_TOTAL] {
+    static TAB: OnceLock<[u16; BORDER_D4_TOTAL]> = OnceLock::new();
+    TAB.get_or_init(|| {
+        fn swap_digits(mut code: usize, digits: usize) -> usize {
+            let mut out = 0usize;
+            let mut p = 1usize;
+            for _ in 0..digits {
+                let d = code % 3;
+                code /= 3;
+                out += (if d == 1 { 2 } else if d == 2 { 1 } else { 0 }) * p;
+                p *= 3;
+            }
+            out
+        }
+        let t = tables();
+        let mut tab = [0u16; BORDER_D4_TOTAL];
+        for raw in 0..RAW_PATTERNS {
+            let id = t.d4_interior_remap[raw] as usize;
+            tab[id] = t.d4_interior_remap[swap_digits(raw, 9)];
+        }
+        for raw in 0..729 {
+            let id = t.edge_canon_map[raw] as usize;
+            tab[id] = t.edge_canon_map[swap_digits(raw, 6)];
+        }
+        for raw in 0..81 {
+            let id = t.corner_canon_map[raw] as usize;
+            tab[id] = t.corner_canon_map[swap_digits(raw, 4)];
+        }
+        tab
+    })
 }
 
 /// Exact D4-equivariant radial adjacency matrices `A[r][dst_sq * 49 + src_sq]` for 5x5 DW conv:

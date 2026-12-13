@@ -111,6 +111,15 @@ impl Searcher<'_> {
         respect_401: bool,
     ) -> SearchResult {
         self.start_ms = (self.time_src)();
+        self.t5a_incr_on = std::env::var("TI_T5A_INCR").map(|v| v == "1").unwrap_or(false);
+        if self.t5a_incr_on {
+            if self.t5a_stack.len() < MAX_PLY {
+                self.t5a_stack.resize_with(MAX_PLY, || None);
+            }
+            for s in self.t5a_stack.iter_mut() {
+                *s = None;
+            }
+        }
         if !self.pol_explicit {
             if let Some(pol) = self.owned_policy.as_mut() {
                 pol.advance_root(b.empty().count_ones() as usize, 4);
@@ -125,6 +134,9 @@ impl Searcher<'_> {
         self.node_limit = limits.max_nodes;
         self.fut_sn = fut_sn_on();
         self.tt.root_empties = b.empty().count_ones() as u8;
+        if let Some(net) = self.nnue {
+            net.ensure_nets_for(b.empty().count_ones() as usize, limits.max_depth);
+        }
         let safety_margin_ms = self.safety_ms;
         self.deadline_ms = limits
             .time
