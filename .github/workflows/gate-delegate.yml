@@ -133,6 +133,11 @@ jobs:
           if ($env:THREADS) { $a += @('--threads', $env:THREADS) }
           Write-Output "hub.cmd $($a -join ' ') [TI_GATE_COMPUTE=$env:TI_GATE_COMPUTE]"
           & 'C:\gitProjects\hub-tsn4\tools\hub.cmd' @a
+          # Hub exit codes: 0 = PASS (P>=95%), 1 = CONTINUE (undecided, extend the gate)
+          # or FAIL. A red run here means "not yet proven", never a crashed pipeline:
+          # the summary step below still publishes the SPRT numbers + artifact.
+          Write-Output "hub gate exit=$LASTEXITCODE (0=pass >=95%, 1=continue/undecided)"
+          exit $LASTEXITCODE
 
       - name: Publish gate summary + artifact (3-day retention, pruned by policy)
         if: always()
