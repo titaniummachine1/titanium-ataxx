@@ -1,0 +1,158 @@
+name: Gate delegate
+
+# Delegation only: GitHub never runs the gate itself (shared runners are noisy
+# and clock-unstable). The `gate` job runs on the owner's laptop via the
+# self-hosted runner (label: titanium-laptop) and executes the Titanium Hub
+# gate there. The hub stays the single authority for gate semantics and
+# promotion records (B14 tags/logs), and the laptop controls any overflow
+# compute dispatch (compute flag, see below) — Actions never touches pools.
+#
+# Triggers (all owner-controlled; fork PRs can NEVER reach the laptop runner):
+#   push to exp/**        -> gate only if head commit message contains [gate]
+#   pull_request labeled  -> gate only if label `gate` AND head repo == this repo
+#   workflow_dispatch     -> manual, with explicit inputs (used for smoke tests)
+# The `build-test` job always runs on GitHub-hosted Ubuntu (read-only token,
+# cargo test only) so fork PRs still get a compile/test signal safely.
+#
+# Compute flag: `compute` workflow input/env TI_GATE_COMPUTE, or `compute=<word>`
+# in the triggering commit message / PR label flow. Values: `local` (default,
+# laptop threads), `local<N>` (N threads), `overflow` (hub policy dispatch:
+# use-or-lose pools first — Codespaces core-hours, Colab/Kaggle GPU for training
+# legs, GCP spot CPU with self-delete for datagen — see docs/T5C_BUCKETS.md).
+# v1: the flag is passed through and logged; threads mapping local<N> is honored.
+
+on:
+  push:
+    branches: ["exp/**"]
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      test_ref:
+        description: "Candidate commit/ref to gate (default: triggering sha)"
+        required: false
+        default: ""
+      base_ref:
+        description: "Baseline ref (default main)"
+        required: false
+        default: "main"
+      kind:
+        description: "Gate kind"
+        required: true
+        default: "search"
+        type: choice
+        options: [search, eval, speed, rules, nonfunctional, tooling]
+      limit_type:
+        description: "nodes (5000 = per-node strength) or time-ms (played clock)"
+        required: true
+        default: "nodes"
+        type: choice
+        options: [nodes, time-ms]
+      limit_value:
+        description: "Node budget or milliseconds"
+        required: true
+        default: "5000"
+      max_games:
+        description: "Optional games cap (hub/SPRT defaults if empty)"
+        required: false
+        default: ""
+      threads:
+        description: "Optional laptop threads (overrides compute=local<N>)"
+        required: false
+        default: ""
+      compute:
+        description: "Compute flag for the hub: local | local<N> | overflow"
+        required: false
+        default: "local"
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test (workspace, debug profile — compile+logic signal only)
+        run: cargo test --workspace
+
+  gate:
+    name: gate (laptop hub)
+    runs-on: [self-hosted, titanium-laptop]
+    timeout-minutes: 240
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[gate]')) ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'gate' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: gate-${{ inputs.test_ref || github.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Resolve gate parameters
+        shell: pwsh
+        run: |
+          $testRef = '${{ inputs.test_ref }}'
+          if (-not $testRef) { $testRef = '${{ github.sha }}' }
+          $baseRef = '${{ inputs.base_ref }}'
+          if (-not $baseRef) { $baseRef = 'main' }
+          $compute = '${{ inputs.compute }}'
+          if ('${{ github.event_name }}' -eq 'push') {
+            $m = [regex]::Match('${{ github.event.head_commit.message }}', 'compute=([a-z0-9_-]+)')
+            if ($m.Success) { $compute = $m.Groups[1].Value }
+          }
+          $threads = '${{ inputs.threads }}'
+          if (-not $threads -and $compute -match '^local(\d+)$') { $threads = $Matches[1] }
+          "TEST_REF=$testRef" >> $env:GITHUB_ENV
+          "BASE_REF=$baseRef" >> $env:GITHUB_ENV
+          "TI_GATE_COMPUTE=$compute" >> $env:GITHUB_ENV
+          "THREADS=$threads" >> $env:GITHUB_ENV
+          Write-Output "gate: test=$testRef base=$baseRef compute=$compute threads=$threads"
+
+      - name: Fetch candidate into the laptop engine checkout
+        shell: pwsh
+        working-directory: C:\gitProjects\mainpromo-ataxx
+        run: git fetch origin $env:TEST_REF --force
+
+      - name: Run hub gate on the laptop (GitHub only delegates)
+        shell: pwsh
+        working-directory: C:\gitProjects\mainpromo-ataxx
+        env:
+          GATE_KIND: ${{ inputs.kind || 'search' }}
+          LIMIT_TYPE: ${{ inputs.limit_type || 'nodes' }}
+          LIMIT_VALUE: ${{ inputs.limit_value || '5000' }}
+          MAX_GAMES: ${{ inputs.max_games }}
+        run: |
+          $a = @('gate', '--test', $env:TEST_REF, '--base', $env:BASE_REF, '--kind', $env:GATE_KIND)
+          if ($env:LIMIT_TYPE -eq 'time-ms') { $a += @('--time-ms', $env:LIMIT_VALUE) }
+          else { $a += @('--nodes', $env:LIMIT_VALUE) }
+          if ($env:MAX_GAMES) { $a += @('--max-games', $env:MAX_GAMES) }
+          if ($env:THREADS) { $a += @('--threads', $env:THREADS) }
+          Write-Output "hub.cmd $($a -join ' ') [TI_GATE_COMPUTE=$env:TI_GATE_COMPUTE]"
+          & 'C:\gitProjects\hub-tsn4\tools\hub.cmd' @a
+
+      - name: Publish gate summary + artifact (3-day retention, pruned by policy)
+        if: always()
+        shell: pwsh
+        working-directory: C:\gitProjects\mainpromo-ataxx
+        run: |
+          $latest = Get-ChildItem 'logs\gates' -Directory -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($latest) {
+            $log = Join-Path $latest.FullName 'sprt.log'
+            if (Test-Path $log) {
+              Copy-Item $log 'gate-summary.log' -Force
+              Get-Content $log -Tail 40 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-summary-${{ github.sha }}
+          path: C:\gitProjects\mainpromo-ataxx\gate-summary.log
+          retention-days: 3
+          if-no-files-found: ignore
