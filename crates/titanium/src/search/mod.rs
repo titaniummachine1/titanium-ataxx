@@ -42,7 +42,17 @@ pub(super) const MAX_PLY: usize = u8::MAX as usize + 1;
 
 pub(super) fn small_net() -> &'static crate::smallnet::SmallNet {
     static SN: std::sync::OnceLock<crate::smallnet::SmallNet> = std::sync::OnceLock::new();
-    SN.get_or_init(crate::smallnet::SmallNet::builtin)
+    SN.get_or_init(|| {
+        // TI_SMALLNET=<path>: calibrated TSN3 override (experiments/gates);
+        // unset or unreadable -> compiled-in builtin (bit-identical default).
+        if let Ok(p) = std::env::var("TI_SMALLNET") {
+            match std::fs::read(&p).ok().and_then(|d| crate::smallnet::SmallNet::parse(&d).ok()) {
+                Some(sn) => return sn,
+                None => eprintln!("[smallnet] TI_SMALLNET={p} unreadable; using builtin"),
+            }
+        }
+        crate::smallnet::SmallNet::builtin()
+    })
 }
 
 thread_local! {

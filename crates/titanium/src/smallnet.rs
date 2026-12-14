@@ -38,6 +38,10 @@ pub struct SmallNet {
     zo: Vec<[i16; W]>,
     ob: [f32; NB],
     skip: [[f32; NB]; 2],
+    /// TSN3 dual-bound calibration offsets in cp, per bucket (zero for TSN2):
+    /// calibrated_lo = base_bound + off_lo, calibrated_hi = base_bound + off_hi.
+    pub off_lo: [f32; NB],
+    pub off_hi: [f32; NB],
     /// 4-bit side-to-move pattern << 4 | 4-bit other pattern -> window state code (0..81)
     code: [u16; 256],
     /// the windows (bit w) that contain each square
@@ -87,15 +91,18 @@ impl SmallNet {
     }
 
     /// "TSN2": magic, NB u32, W u32, ft i16[2916*W], fb i16[W], zo i16[NB*W], ob f32[NB], skip f32[2*NB] (little endian).
+    /// "TSN3": TSN2 layout with magic TSN3 + off_lo f32[NB] + off_hi f32[NB] (cp) appended.
     pub fn parse(d: &[u8]) -> Result<SmallNet, String> {
-        if d.len() < 12 || &d[..4] != b"TSN2" {
-            return Err("not a TSN2 file".into());
+        let is3 = d.len() >= 4 && &d[..4] == b"TSN3";
+        if d.len() < 12 || !is3 && &d[..4] != b"TSN2" {
+            return Err("not a TSN2/TSN3 file".into());
         }
         let u = |i: usize| u32::from_le_bytes(d[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
         if (u(0), u(1)) != (NB, W) {
             return Err(format!("small net is {}x{}, this engine is built for {NB}x{W}", u(0), u(1)));
         }
-        let want = 12 + 2 * (NROWS * W + W + NB * W) + 4 * (NB + 2 * NB);
+        let want2 = 12 + 2 * (NROWS * W + W + NB * W) + 4 * (NB + 2 * NB);
+        let want = if is3 { want2 + 8 * NB } else { want2 };
         if d.len() != want {
             return Err(format!("small net has {} bytes, expected {want}", d.len()));
         }
@@ -123,6 +130,13 @@ impl SmallNet {
         let mut skip = [[0f32; NB]; 2];
         skip[0].copy_from_slice(&skv[..NB]);
         skip[1].copy_from_slice(&skv[NB..]);
+        let (mut off_lo, mut off_hi) = ([0f32; NB], [0f32; NB]);
+        if is3 {
+            let lov = f32s(fstart + 12 * NB, NB);
+            let hiv = f32s(fstart + 16 * NB, NB);
+            off_lo.copy_from_slice(&lov);
+            off_hi.copy_from_slice(&hiv);
+        }
         let mut code = [0u16; 256];
         for (idx, c) in code.iter_mut().enumerate() {
             let (us, them) = (idx >> 4, idx & 15);
@@ -145,7 +159,7 @@ impl SmallNet {
                 }
             }
         }
-        Ok(SmallNet { ft, fb, zo, ob, skip, code, sq_win })
+        Ok(SmallNet { ft, fb, zo, ob, skip, off_lo, off_hi, code, sq_win })
     }
 
     #[inline(always)]
@@ -183,7 +197,59 @@ impl SmallNet {
     #[allow(clippy::too_many_arguments)]
     pub fn child_bound(&self, parent: &Acc, p_own: u64, p_opp: u64, c_own: u64, c_opp: u64, empties: u32, parent_cp: i32, hand_cp: i32) -> i32 {
         let a = self.child_acc(parent, p_own, p_opp, c_own, c_opp);
-        self.bound_acc(&a, empties, parent_cp, hand_cp)
+        self.child_bound_dual_acc(&a, empties, parent_cp, hand_cp).0
+    }
+
+    /// Calibrated dual bounds (child view cp): (lo, hi) = base bound + per-bucket
+    /// TSN3 offsets. For TSN2 nets offsets are zero (legacy single bound).
+    #[inline]
+    pub fn child_bound_dual(&self, parent: &Acc, p_own: u64, p_opp: u64, c_own: u64, c_opp: u64, empties: u32, parent_cp: i32, hand_cp: i32) -> (i32, i32) {
+        let a = self.child_acc(parent, p_own, p_opp, c_own, c_opp);
+        self.child_bound_dual_acc(&a, empties, parent_cp, hand_cp)
+    }
+
+    #[inline(always)]
+    pub fn child_bound_dual_acc(&self, a: &Acc, empties: u32, parent_cp: i32, hand_cp: i32) -> (i32, i32) {
+        let bk = (empties as usize * NB / 50).min(NB - 1);
+        let base = self.bound_acc(a, empties, parent_cp, hand_cp);
+        (
+            base + self.off_lo[bk].round() as i32,
+            base + self.off_hi[bk].round() as i32,
+        )
+    }
+
+    /// Serialize as TSN3 (TSN2 body + dual offset tables, cp units).
+    pub fn to_bytes3(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + 2 * (NROWS * W + W + NB * W) + 4 * (NB + 2 * NB + 2 * NB));
+        out.extend_from_slice(b"TSN3");
+        out.extend_from_slice(&(NB as u32).to_le_bytes());
+        out.extend_from_slice(&(W as u32).to_le_bytes());
+        for v in &self.ft {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in &self.fb {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for bk in 0..NB {
+            for v in &self.zo[bk] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for v in &self.ob {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for row in &self.skip {
+            for v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for v in &self.off_lo {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in &self.off_hi {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     }
 
     /// The child's accumulator: the parent's (children's view) with the windows the move touched swapped.
@@ -365,5 +431,168 @@ mod tests {
         // every square sits in 1..=4 windows, the corner in exactly one
         assert_eq!(net.sq_win[0].count_ones(), 1);
         assert_eq!(net.sq_win[24].count_ones(), 4);
+    }
+
+    /// Calibration measurement: bundled SmallNet bound residuals vs the
+    /// exported t5b3p_routea1 big net on strided phoenix rows (random legal
+    /// move per row). Prints per-bucket residual quantiles (big - bound):
+    /// the q02/q98 are the dual-bound offset candidates.
+    #[test]
+    #[ignore]
+    fn smallnet_calibration_bench() {
+        use std::io::{Read, Seek, SeekFrom};
+        let nn = crate::nnue::Nnue::load(r"C:\gitProjects\titanium-ataxx\data\nnue\t5b3p_routea1.tnn").unwrap();
+        let sn = SmallNet::builtin();
+        let mut f = std::fs::File::open(r"C:\gitProjects\titanium-ataxx\data\gen_phoenix\phoenix_55m_train.tdat").unwrap();
+        let total = (f.metadata().unwrap().len() / 48) as usize;
+        let target = 60_000usize;
+        let stride = (total / target).max(1);
+        let mut res: Vec<Vec<i32>> = vec![Vec::new(); NB];
+        let mut rec = [0u8; 48];
+        let (mut done, mut idx) = (0usize, 0usize);
+        while done < target && idx * stride < total {
+            f.seek(SeekFrom::Start((idx * stride * 48) as u64)).unwrap();
+            f.read_exact(&mut rec).unwrap();
+            idx += 1;
+            let label_cp = f32::from_le_bytes(rec[20..24].try_into().unwrap());
+            if !label_cp.is_finite() || label_cp.abs() >= 98_000.0 {
+                continue;
+            }
+            let occ0 = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+            let occ1 = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+            let b = Board::from_occ(occ0, occ1, 0, rec[40]);
+            let mut list = MoveList::new();
+            b.legal_moves_dedup_into(&mut list);
+            if list.is_empty() {
+                continue;
+            }
+            let mut s = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let m = list.move_at((s % list.len() as u64) as usize);
+            if m.is_pass() {
+                continue;
+            }
+            let child = b.make(m);
+            let bt = b.turn as usize;
+            let ct = child.turn as usize;
+            let parent_cp = nn.eval_with_dis(&b, 0).0;
+            let hand = crate::search::evaluate(&child, None, false);
+            let pa = sn.parent_acc(b.occ[bt], b.occ[1 - bt]);
+            let lo = sn.child_bound(
+                &pa,
+                b.occ[bt],
+                b.occ[1 - bt],
+                child.occ[ct],
+                child.occ[1 - ct],
+                child.empty().count_ones(),
+                parent_cp,
+                hand,
+            );
+            let big = nn.eval_with_dis(&child, 0).0;
+            if big.abs() > 8000 {
+                continue;
+            }
+            let bk = ((child.empty().count_ones() as usize) * NB / 50).min(NB - 1);
+            res[bk].push(big - lo);
+            done += 1;
+        }
+        let q = |v: &[i32], p: f64| -> i32 {
+            if v.is_empty() {
+                0
+            } else {
+                v[(((p * (v.len() as f64 - 1.0)).round()) as usize).min(v.len() - 1)]
+            }
+        };
+        let mut all: Vec<i32> = res.iter().flatten().cloned().collect();
+        all.sort();
+        let viol = all.iter().filter(|&&r| r < 0).count() as f64 / all.len().max(1) as f64;
+        println!("calibration rows={done} (skipped proof rows)");
+        println!(
+            "ALL n={} mean={:.1} q01={} q02={} q05={} q50={} q95={} q98={} q99={} frac(big<lo)={:.3}",
+            all.len(),
+            all.iter().sum::<i32>() as f64 / all.len().max(1) as f64,
+            q(&all, 0.01), q(&all, 0.02), q(&all, 0.05), q(&all, 0.50),
+            q(&all, 0.95), q(&all, 0.98), q(&all, 0.99), viol
+        );
+        for bk in 0..NB {
+            let v = &mut res[bk];
+            if v.len() < 50 {
+                continue;
+            }
+            v.sort();
+            let viol = v.iter().filter(|&&r| r < 0).count() as f64 / v.len() as f64;
+            println!(
+                "bk{bk:2} n={:5} mean={:7.1} q02={:6} q50={:6} q98={:6} viol={:.3}",
+                v.len(),
+                v.iter().sum::<i32>() as f64 / v.len() as f64,
+                q(v, 0.02), q(v, 0.50), q(v, 0.98), viol
+            );
+        }
+
+        // ---- fit dual offsets (q02/q98 per bucket; sparse buckets filled
+        // from the nearest populated neighbour), validate, write TSN3.
+        let mut off_lo = [0f32; NB];
+        let mut off_hi = [0f32; NB];
+        let mut have = [false; NB];
+        for bk in 0..NB {
+            if res[bk].len() >= 200 {
+                res[bk].sort();
+                off_lo[bk] = q(&res[bk], 0.02) as f32;
+                off_hi[bk] = q(&res[bk], 0.98) as f32;
+                have[bk] = true;
+            }
+        }
+        for bk in 0..NB {
+            if !have[bk] {
+                let mut src: Option<usize> = None;
+                for d in 1..NB {
+                    if bk >= d && have[bk - d] {
+                        src = Some(bk - d);
+                        break;
+                    }
+                    if bk + d < NB && have[bk + d] {
+                        src = Some(bk + d);
+                        break;
+                    }
+                }
+                if let Some(s) = src {
+                    off_lo[bk] = off_lo[s];
+                    off_hi[bk] = off_hi[s];
+                }
+            }
+        }
+        let (mut viol2, mut tot2) = (0usize, 0usize);
+        for bk in 0..NB {
+            for &r in &res[bk] {
+                tot2 += 1;
+                if (r as f32) < off_lo[bk] {
+                    viol2 += 1;
+                }
+            }
+        }
+        println!("fit: in-sample viol with calibrated lo = {:.4} (target ~0.02)", viol2 as f64 / tot2.max(1) as f64);
+        for bk in 0..NB {
+            println!(
+                "off bk{bk:2} n={:5} lo={:7.1} hi={:7.1} {}",
+                res[bk].len(),
+                off_lo[bk],
+                off_hi[bk],
+                if have[bk] { "" } else { "(filled)" }
+            );
+        }
+        let mut sn2 = SmallNet::parse(blob()).unwrap();
+        sn2.off_lo = off_lo;
+        sn2.off_hi = off_hi;
+        let out_path = std::env::var("CAL_OUT")
+            .unwrap_or_else(|_| r"C:\gitProjects\mainpromo-ataxx\data\nnue\fut_small_t5b3p.tsn".to_string());
+        let bytes = sn2.to_bytes3();
+        // round-trip check through the parser before writing
+        let back = SmallNet::parse(&bytes).unwrap();
+        assert_eq!(back.off_lo, off_lo);
+        assert_eq!(back.off_hi, off_hi);
+        std::fs::write(&out_path, &bytes).unwrap();
+        println!("wrote TSN3 {} ({} B)", out_path, bytes.len());
     }
 }
