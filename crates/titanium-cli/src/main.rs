@@ -99,6 +99,12 @@ fn main() -> ExitCode {
             max_depth_flag(&args),
             bz_default(&args),
         ),
+        "codingame" => codingame_cmd(
+            flag_int(&args, "--tt-bits").unwrap_or(20) as usize,
+            flag_str(&args, "--tuple"),
+            args.iter().any(|x| x == "--tuple-native"),
+            network_flag(&args),
+        ),
         "sperft" => sperft_cmd(
             depth_flag(&args, 8),
             flag_int(&args, "--games").unwrap_or(8) as usize,
@@ -1238,6 +1244,162 @@ fn serve_cmd(
             }
         }
         // "stop" ignored: searches are synchronous.
+    }
+    ExitCode::SUCCESS
+}
+
+/// CodinGame Ataxx adapter (correctness branch, compression later):
+/// exterior follows CodinGame rules (bottom-up rows, referee legal list,
+/// verbatim pass/sole-legal); interior search is main classic search, whose
+/// ply>0 nodes use the Botzone terminal oracle (search/bz.rs semantics).
+fn codingame_cmd(
+    tt_bits: usize,
+    tup_spec: Option<String>,
+    tup_native: bool,
+    nnue_spec: Option<String>,
+) -> ExitCode {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+    let nnue_spec = resolve_nnue_spec(&nnue_spec);
+    let owned_nn = match load_nnue_spec(&nnue_spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("codingame: nnue: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tup_spec = eff_tuple_spec(&tup_spec, &nnue_spec);
+    let owned_tup = match load_tuple_preset(&tup_spec) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("codingame: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    searcher.set_tuple(owned_tup.as_ref());
+    searcher.set_tuple_native(tup_native && owned_tup.is_some());
+    searcher.set_nnue(owned_nn.as_ref());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let id_line = match lines.next() {
+        Some(Ok(s)) => s,
+        _ => return ExitCode::SUCCESS,
+    };
+    let id: u8 = id_line.trim().parse().unwrap_or(0);
+    let mut first = true;
+    loop {
+        let turn_start = Instant::now();
+        let mut occ = [0u64; 2];
+        let mut blk = 0u64;
+        let mut ok = true;
+        // 7 rows bottom->top (rank1 first); engine squares are top->bottom.
+        for r in 0..7usize {
+            match lines.next() {
+                Some(Ok(s)) => {
+                    let engine_row = 6 - r;
+                    for (x, ch) in s.trim().chars().take(7).enumerate() {
+                        let bit = 1u64 << (engine_row * 7 + x);
+                        match ch {
+                            '0' => occ[0] |= bit,
+                            '1' => occ[1] |= bit,
+                            '#' => blk |= bit,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        let _last = match lines.next() {
+            Some(Ok(s)) => s,
+            _ => break,
+        };
+        let cnt_line = match lines.next() {
+            Some(Ok(s)) => s,
+            _ => break,
+        };
+        let n: usize = cnt_line.trim().parse().unwrap_or(0);
+        let mut actions: Vec<String> = Vec::new();
+        for _ in 0..n {
+            match lines.next() {
+                Some(Ok(s)) => actions.push(s.trim().to_string()),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || actions.is_empty() {
+            break;
+        }
+        if actions.len() == 1 {
+            let _ = writeln!(out, "{}", actions[0]);
+            let _ = out.flush();
+            first = false;
+            continue;
+        }
+        let board = Board::from_occ(occ[0], occ[1], blk, id);
+        let reply: String = if !board.has_moves(id) {
+            actions
+                .iter()
+                .find(|a| a.as_str() == "pass")
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone())
+        } else {
+            let mut cand: Vec<(Move, String)> = Vec::new();
+            for a in &actions {
+                if a == "pass" {
+                    continue;
+                }
+                if let Some(m) = board.parse_uai_move(a) {
+                    cand.push((m, a.clone()));
+                }
+            }
+            if cand.is_empty() {
+                actions[0].clone()
+            } else {
+                let ms = if first { 880 } else { 85 };
+                let limits = SearchLimits {
+                    time: Some(Duration::from_millis(ms)),
+                    max_nodes: None,
+                    max_depth: 255,
+                };
+                let t0 = Instant::now();
+                let r = searcher.search(&board, &limits);
+                eprintln!(
+                    "codingame turn depth={} nodes={} score={} ms={}",
+                    r.depth,
+                    r.nodes,
+                    r.score,
+                    t0.elapsed().as_millis()
+                );
+                match r.best {
+                    Some(best) => cand
+                        .iter()
+                        .find(|(m, _)| {
+                            if best.is_clone() {
+                                m.is_clone() && m.to == best.to
+                            } else {
+                                *m == best
+                            }
+                        })
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or_else(|| actions[0].clone()),
+                    None => actions[0].clone(),
+                }
+            }
+        };
+        let _ = writeln!(out, "{reply}");
+        let _ = out.flush();
+        let _ = turn_start;
+        first = false;
     }
     ExitCode::SUCCESS
 }
