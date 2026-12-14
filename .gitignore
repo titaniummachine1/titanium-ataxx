@@ -72,3 +72,5 @@ credentials.json
 # Local job runtime & run registry (machine state, never committed)
 .ti-jobs/
 runs.jsonl
+
+codingame/ataxx_titanium.rs
