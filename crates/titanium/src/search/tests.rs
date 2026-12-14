@@ -351,7 +351,8 @@ fn classic_oracle_white_takes_hole() {
     assert!(b.captures(m.to) >= 5, "hole clone flips the wall, caps {}", b.captures(m.to));
 }
 
-// Play-out to termination at 1-ply search per move (cheap in the default suite).
+// Play-out to termination at the played clock: 100 ms/move budget, but search
+// ends early once the oracle terminal is found (nothing more to search).
 #[test]
 fn classic_oracle_clone_fill_playout() {
     // Intact wall, black to move: play out with engine moves (classic exterior,
@@ -369,7 +370,17 @@ fn classic_oracle_clone_fill_playout() {
             b = b.make_pass();
             continue;
         }
-        let r = se.search(&b, &no_time(1));
+        let limits = SearchLimits {
+            time: Some(std::time::Duration::from_millis(100)),
+            max_nodes: None,
+            max_depth: 255,
+        };
+        let r = se.search(&b, &limits);
+        assert!(
+            r.elapsed.as_millis() < 100,
+            "search must finish early on oracle terminal, took {} ms",
+            r.elapsed.as_millis()
+        );
         let m = r.best.expect("mobile side must have a move");
         if b.turn == 0 {
             assert!(m.is_clone(), "black must clone-fill, got {m:?}");
