@@ -305,8 +305,9 @@ fn classic_oracle_white_wall_clones_fill_not_jump_break() {
     assert!(!b.has_moves(1), "white must be boxed in at the root");
     assert!(b.bz_over());
     assert_eq!(b.counts(), (14, 14));
+    // One-ply check only: clone passes, jump fails (depth 1 is enough here).
     let mut se = Searcher::with_tt_bits(16);
-    let r = se.search(&b, &no_time(4));
+    let r = se.search(&b, &no_time(1));
     let m = r.best.expect("must play a move");
     assert!(b.legal_moves().contains(&m), "{m:?} illegal");
     assert!(r.score > MATE - 2000, "oracle mate expected, got {}", r.score);
@@ -350,10 +351,8 @@ fn classic_oracle_white_takes_hole() {
     assert!(b.captures(m.to) >= 5, "hole clone flips the wall, caps {}", b.captures(m.to));
 }
 
-// On-demand only (heavy scenario play-out, not casual cargo test runs):
-// cargo test --release -p titanium classic_oracle_clone_fill_playout -- --ignored
+// Play-out to termination at 1-ply search per move (cheap in the default suite).
 #[test]
-#[ignore]
 fn classic_oracle_clone_fill_playout() {
     // Intact wall, black to move: play out with engine moves (classic exterior,
     // white passes while stuck). Every black move must be a clone filling the
@@ -370,7 +369,7 @@ fn classic_oracle_clone_fill_playout() {
             b = b.make_pass();
             continue;
         }
-        let r = se.search(&b, &no_time(3));
+        let r = se.search(&b, &no_time(1));
         let m = r.best.expect("mobile side must have a move");
         if b.turn == 0 {
             assert!(m.is_clone(), "black must clone-fill, got {m:?}");
