@@ -265,6 +265,154 @@ fn bz_stuck_side_to_move_loses_by_count() {
 }
 
 #[test]
+fn classic_oracle_stuck_opponent_tiebreak_prefers_clone() {
+    // White boxed in (no reply to any black move): every root move reaches the
+    // ply>0 Botzone-oracle terminal at the same mate distance, so scores tie.
+    // Tiebreak must prefer a clone (fills board) over a jump (vacates source).
+    let s = "oxx....
+xxx....
+xxx....
+.......
+.......
+.......
+......x b";
+    let b = Board::from_str(s).unwrap();
+    assert!(b.has_moves(0));
+    assert!(!b.has_moves(1));
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(1));
+    let m = r.best.expect("classic search must still play a legal move");
+    assert!(b.legal_moves().contains(&m), "{m:?} illegal");
+    assert!(r.score > MATE - 2000, "oracle mate expected, got {}", r.score);
+    assert!(m.is_clone(), "depth-1 terminal tie must prefer clone, got {m:?}");
+    let mut se6 = Searcher::with_tt_bits(16);
+    let r6 = se6.search(&b, &no_time(6));
+    let m6 = r6.best.expect("deep search must still play a legal move");
+    assert!(b.legal_moves().contains(&m6), "{m6:?} illegal");
+    assert!(r6.score > MATE - 2000, "deep oracle mate expected, got {}", r6.score);
+}
+
+#[test]
+fn classic_oracle_white_wall_clones_fill_not_jump_break() {
+    // White on the right wall, 2 wide (files f,g); black wall 2 wide (d,e) to
+    // its left; empty board (a,b,c) beyond. White has no moves while the wall
+    // is intact. A black jump vacates a wall square and frees white; clones
+    // keep the blockade and fill the board. Best move must be a clone.
+    let row = "...xxoo";
+    let s = (0..7).map(|_| row).collect::<Vec<_>>().join("\n") + " b";
+    let b = Board::from_str(&s).unwrap();
+    assert!(b.has_moves(0));
+    assert!(!b.has_moves(1), "white must be boxed in at the root");
+    assert!(b.bz_over());
+    assert_eq!(b.counts(), (14, 14));
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(4));
+    let m = r.best.expect("must play a move");
+    assert!(b.legal_moves().contains(&m), "{m:?} illegal");
+    assert!(r.score > MATE - 2000, "oracle mate expected, got {}", r.score);
+    assert!(m.is_clone(), "must clone-fill, not jump-break: {m:?}");
+}
+
+#[test]
+fn classic_oracle_hole_plug_or_lose_clone() {
+    // Wall position with one hole (e4) in the black wall next to white.
+    // Black to move must clone d4->e4 plugging the hole; any other move lets
+    // white clone into e4 and flip 5 wall stones (d3,d4,d5,e3,e5).
+    let mut rows: Vec<String> = (0..7).map(|_| "...xxoo".to_string()).collect();
+    rows[3] = "...x.oo".to_string(); // rank4: hole at e4 (file e)
+    let s = rows.join("\n") + " b";
+    let b = Board::from_str(&s).unwrap();
+    assert!(b.has_moves(0) && b.has_moves(1), "both mobile while hole open");
+    assert!(!b.bz_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(4));
+    let m = r.best.expect("must play a move");
+    assert!(b.legal_moves().contains(&m), "{m:?} illegal");
+    assert!(m.is_clone(), "must plug hole with a clone, got {m:?}");
+    assert_eq!(m.to, 25, "clone must land on e4 hole, got {m:?}");
+    assert!(r.score > MATE - 2000, "plug leads to oracle mate, got {}", r.score);
+}
+
+#[test]
+fn classic_oracle_white_takes_hole() {
+    // Same hole, white to move: white clone into e4 flips 5 black wall stones.
+    let mut rows: Vec<String> = (0..7).map(|_| "...xxoo".to_string()).collect();
+    rows[3] = "...x.oo".to_string();
+    let s = rows.join("\n") + " w";
+    let b = Board::from_str(&s).unwrap();
+    assert_eq!(b.turn, 1);
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(4));
+    let m = r.best.expect("must play a move");
+    assert!(b.legal_moves().contains(&m), "{m:?} illegal");
+    assert!(m.is_clone(), "white take-back must be the clone into the hole, got {m:?}");
+    assert_eq!(m.to, 25, "clone must land on e4 hole, got {m:?}");
+    assert!(b.captures(m.to) >= 5, "hole clone flips the wall, caps {}", b.captures(m.to));
+}
+
+// On-demand only (heavy scenario play-out, not casual cargo test runs):
+// cargo test --release -p titanium classic_oracle_clone_fill_playout -- --ignored
+#[test]
+#[ignore]
+fn classic_oracle_clone_fill_playout() {
+    // Intact wall, black to move: play out with engine moves (classic exterior,
+    // white passes while stuck). Every black move must be a clone filling the
+    // board; final counts 35-14 when full.
+    let row = "...xxoo";
+    let s = (0..7).map(|_| row).collect::<Vec<_>>().join("\n") + " b";
+    let mut b = Board::from_str(&s).unwrap();
+    let mut se = Searcher::with_tt_bits(16);
+    for _ in 0..100 {
+        if b.empty() == 0 {
+            break;
+        }
+        if !b.has_moves(b.turn) {
+            b = b.make_pass();
+            continue;
+        }
+        let r = se.search(&b, &no_time(3));
+        let m = r.best.expect("mobile side must have a move");
+        if b.turn == 0 {
+            assert!(m.is_clone(), "black must clone-fill, got {m:?}");
+        }
+        b = b.make(m);
+    }
+    assert_eq!(b.empty(), 0, "board must fill completely");
+    assert_eq!(b.counts(), (35, 14));
+}
+
+#[test]
+fn classic_oracle_white_wall_hole_black_clones_fill() {
+    // Same wall as classic_oracle_white_wall_clones_fill_not_jump_break, but one
+    // WHITE piece in the corner (g7, top-right) is removed. The hole gives white
+    // legal moves again (clone/jump into g7) while it is otherwise stuck. Black
+    // to move must start filling the empty side with clones; any jump vacates a
+    // wall square (directly, or the e7->g7 plug-jump vacating e7) and frees
+    // white to flip the wall. Best move must be a clone.
+    let mut rows: Vec<String> = (0..7).map(|_| "...xxoo".to_string()).collect();
+    rows[0] = "...xxo.".to_string(); // rank7: g7 (top-right corner) empty
+    let s = rows.join("\n") + " b";
+    let b = Board::from_str(&s).unwrap();
+    assert!(b.has_moves(0), "black must be mobile");
+    assert!(b.has_moves(1), "hole must give white legal moves");
+    assert!(!b.bz_over());
+    // Played clock: 100 ms/move (B9), not fixed depth. At fixed depth 4 the
+    // engine still plug-jumps e7g7 (horizon: white's g5e7 flip-5 refutation
+    // lands beyond the leaf eval's favour); by depth 6+ / 100 ms it correctly
+    // clone-fills instead (CLI sweep: depth10 in 40 ms).
+    let mut se = Searcher::with_tt_bits(16);
+    let limits = SearchLimits {
+        time: Some(std::time::Duration::from_millis(100)),
+        max_nodes: None,
+        max_depth: 255,
+    };
+    let r = se.search(&b, &limits);
+    let m = r.best.expect("must play a move");
+    assert!(b.legal_moves().contains(&m), "{m:?} illegal");
+    assert!(m.is_clone(), "must clone-fill, not jump/blunder: {m:?}");
+}
+
+#[test]
 fn bz_rules_still_terminates_from_start() {
     let b = Board::botzone_start();
     assert_eq!(b.counts(), (2, 2));
