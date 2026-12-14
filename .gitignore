@@ -74,3 +74,7 @@ credentials.json
 runs.jsonl
 
 codingame/ataxx_titanium.rs
+
+codingame/quant_bench.rs
+codingame/bucket_bench.rs
+codingame/quant_out/
