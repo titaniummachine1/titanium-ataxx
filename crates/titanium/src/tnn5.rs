@@ -1,7 +1,7 @@
 //! `TNN5` non-incremental L2-hot NNUE inference (`T5A1` Speed-Demon `S-49-h64-i8-mlp16` and
 //! `T5B1` Spatial Jump-Radius `B2-16-D4DW5`), built on stateless `BorderD4` 3x3 patterns + globals.
 //! `T5C1` is the whole-net successor: 16 nets (buckets), one **whole** net (trunk+head) per
-//! empty-count phase — see `docs/T5C_BUCKETS.md` for the definition and the disk/RAM/cache
+//! empty-count phase â€” see `docs/T5C_BUCKETS.md` for the definition and the disk/RAM/cache
 //! residency contract. In T5B1 the same header field meant head-only buckets over a shared
 //! trunk; never confuse the two formats.
 //!
@@ -29,6 +29,7 @@ pub const T5B2_MAGIC: &[u8; 4] = b"T5B2";
 /// each neuron emits [clamp(z), clamp(z)^2] (l1/l2 fields count neurons, effective
 /// widths are 2*l1 into L2 and 2*(l1+l2) into the output).
 pub const T5B3_MAGIC: &[u8; 4] = b"T5B3";
+pub const T5B4_MAGIC: &[u8; 4] = b"T5B4";
 
 // Best empirical Haswell _mm_prefetch lookahead (updated by prefetch_bench verification).
 const T5A_PREFETCH_K: usize = 4;
@@ -128,6 +129,7 @@ pub struct Tnn5B {
     pub nets: usize,
     pub globals: usize, // GLOBAL_K (T5B1) or GLOBAL_K2 (T5B2/T5B3)
     pub pair: bool,     // T5B3: SCReLU pair activations at both hidden layers
+    pub dw_pair: bool,  // T5B4: DW pooled pair (pool(clamp) || pool(clamp^2)), pdim x2 (w32 only)
     pub has_dis: bool,
     // f32 reference tensors
     lut: Vec<f32>,
@@ -213,7 +215,7 @@ fn quantize_i16_vec(v: &[f32], sh: u8) -> Vec<i16> {
 
 impl Tnn5 {
     pub fn is_tnn5_magic(d: &[u8]) -> bool {
-        d.len() >= 4 && (&d[0..4] == T5A_MAGIC || &d[0..4] == T5B_MAGIC || &d[0..4] == T5C_MAGIC || &d[0..4] == T5B2_MAGIC || &d[0..4] == T5B3_MAGIC)
+        d.len() >= 4 && (&d[0..4] == T5A_MAGIC || &d[0..4] == T5B_MAGIC || &d[0..4] == T5C_MAGIC || &d[0..4] == T5B2_MAGIC || &d[0..4] == T5B3_MAGIC || &d[0..4] == T5B4_MAGIC)
     }
 
     pub fn parse(d: &[u8]) -> io::Result<Self> {
@@ -314,6 +316,7 @@ impl Tnn5 {
                 nets,
                 globals,
                 false,
+                false,
                 has_dis,
                 lut,
                 dw,
@@ -378,6 +381,7 @@ impl Tnn5 {
                 nets,
                 globals,
                 false,
+                false,
                 has_dis,
                 lut,
                 dw,
@@ -395,7 +399,7 @@ impl Tnn5 {
                 dis_w,
                 dis_b,
             )))
-        } else if &d[0..4] == T5B3_MAGIC {
+        } else if &d[0..4] == T5B3_MAGIC || &d[0..4] == T5B4_MAGIC {
             if d.len() < 32 {
                 return Err(bad("T5B3 header too short"));
             }
@@ -411,13 +415,18 @@ impl Tnn5 {
                 return Err(bad(format!("T5B3 unsupported shape: entries={entries} w={width} l1={l1} l2={l2} b={nets} g={globals}")));
             }
             let has_dis = (flags & 1) != 0;
+            let dw_pair = &d[0..4] == T5B4_MAGIC;
+            if dw_pair && width != 32 {
+                return Err(bad(format!("T5B4 DW-pair supported at w32 only: w={width}")));
+            }
             let mut p = 32usize;
             let lut = take_f32s(d, &mut p, entries * width)?;
             let dw = take_f32s(d, &mut p, D4_RADII * width)?;
             let dw_b = take_f32s(d, &mut p, width)?;
             let pool_dim = POOL_REGIONS * width;
-            let dtab = take_f32s(d, &mut p, DELTA_BINS * pool_dim)?;
-            let l1_w = take_f32s(d, &mut p, nets * l1 * pool_dim)?;
+            let pdim_file = if dw_pair { 2 * pool_dim } else { pool_dim };
+            let dtab = take_f32s(d, &mut p, DELTA_BINS * pdim_file)?;
+            let l1_w = take_f32s(d, &mut p, nets * l1 * pdim_file)?;
             let l1_b = take_f32s(d, &mut p, nets * l1)?;
             let l1_gw = take_f32s(d, &mut p, nets * l1 * globals)?;
             let film_g = take_f32s(d, &mut p, nets * DELTA_BINS * l1)?;
@@ -441,6 +450,7 @@ impl Tnn5 {
                 nets,
                 globals,
                 true,
+                dw_pair,
                 has_dis,
                 lut,
                 dw,
@@ -1386,6 +1396,7 @@ impl Tnn5B {
         nets: usize,
         globals: usize,
         pair: bool,
+        dw_pair: bool,
         has_dis: bool,
         lut: Vec<f32>,
         dw: Vec<f32>,
@@ -1456,9 +1467,10 @@ impl Tnn5B {
         for k in 0..30 {
             gi_mult[k] = (((1u32 << sh_y) as f64 * 256.0) / nnfeat::GLOBAL_DIV3[k]).round() as i32;
         }
+        let pdim_eff = if dw_pair { 2 * POOL_REGIONS * width } else { POOL_REGIONS * width };
         let (l1_wt_i16, l2_wt_i16) = if width == 64 || width == 32 || width == 16 {
             (
-                Aligned::from_vec(transpose_w(&l1q, nets, POOL_REGIONS * width, l1)),
+                Aligned::from_vec(transpose_w(&l1q, nets, pdim_eff, l1)),
                 Aligned::from_vec(transpose_w(&l2q, nets, if pair { 2 * l1 } else { l1 }, l2)),
             )
         } else {
@@ -1474,6 +1486,7 @@ impl Tnn5B {
             nets,
             globals,
             pair,
+            dw_pair,
             has_dis,
             lut_i16: Aligned::from_vec(quantize_i16_vec(&lut, sh_grid)),
             dw_i16: Aligned::from_vec(quantize_i16_vec(&dw, sh_dw)),
@@ -1532,6 +1545,7 @@ impl Tnn5B {
         }
 
         let mut pools = [[0.0f32; 64]; POOL_REGIONS];
+        let mut pools2 = [[0.0f32; 64]; POOL_REGIONS];
         let tab = pat3::tables();
         for sq in 0..SQUARES {
             let r0 = (sq / 7) as i32;
@@ -1565,15 +1579,29 @@ impl Tnn5B {
                 pools[0][c] += y * (1.0 / 16.0);
                 let gs = if g < 3 { 1.0 / 8.0 } else { 1.0 / 4.0 };
                 pools[1 + g][c] += y * gs;
+                if self.dw_pair {
+                    let y2 = y * y;
+                    pools2[0][c] += y2 * (1.0 / 16.0);
+                    pools2[1 + g][c] += y2 * gs;
+                }
             }
         }
 
         let mut p_in = [0.0f32; 320];
-        let drow = &self.dtab[db_us * pdim..(db_us + 1) * pdim];
+        let pdim_eff = if self.dw_pair { 2 * pdim } else { pdim };
+        let drow = &self.dtab[db_us * pdim_eff..(db_us + 1) * pdim_eff];
         for reg in 0..POOL_REGIONS {
             for c in 0..w {
                 let k = reg * w + c;
                 p_in[k] = (pools[reg][c] + drow[k]).clamp(0.0, 1.0);
+            }
+        }
+        if self.dw_pair {
+            for reg in 0..POOL_REGIONS {
+                for c in 0..w {
+                    let k = pdim + reg * w + c;
+                    p_in[k] = (pools2[reg][c] + drow[k]).clamp(0.0, 1.0);
+                }
             }
         }
 
@@ -1581,9 +1609,9 @@ impl Tnn5B {
         let fg_off = (net * DELTA_BINS + db_us) * self.l1;
         for j in 0..self.l1 {
             let r = net * self.l1 + j;
-            let row = &self.l1_w[r * pdim..(r + 1) * pdim];
+            let row = &self.l1_w[r * pdim_eff..(r + 1) * pdim_eff];
             let mut s = self.l1_b[r];
-            for k in 0..pdim {
+            for k in 0..pdim_eff {
                 s += row[k] * p_in[k];
             }
             let grow = &self.l1_gw[r * self.globals..(r + 1) * self.globals];
@@ -1659,6 +1687,7 @@ impl Tnn5B {
         let (db_us, gi) = globals_int_of(self.globals, b);
         let w = self.width;
         let pdim = POOL_REGIONS * w;
+        let pdim_eff = if self.dw_pair { 2 * pdim } else { pdim };
 
         let mut grid = [[0i16; 64]; 121];
         for r in 0..7usize {
@@ -1669,6 +1698,7 @@ impl Tnn5B {
             }
         }
         let mut g = [[0i16; 64]; 4];
+        let mut g2 = [[0i32; 64]; 4];
         let tab = pat3::tables();
         let top_y = 1i16 << self.sh_y;
         let res_shift = 15 - self.sh_dw as i32;
@@ -1694,12 +1724,16 @@ impl Tnn5B {
                         let prod = (sums[ri][ch] as i32 * self.dw_i16[ri * w + ch] as i32 + 16384) >> 15;
                         m += prod;
                     }
-                    g[grp][ch] += (m.clamp(0, top_y as i32)) as i16;
+                    let act = m.clamp(0, top_y as i32);
+                    g[grp][ch] += act as i16;
+                    if self.dw_pair {
+                        g2[grp][ch] += (act * act) >> self.sh_y;
+                    }
                 }
                 sq += 1;
             }
         }
-        let drow = &self.dtab_i16[db_us * pdim..(db_us + 1) * pdim];
+        let drow = &self.dtab_i16[db_us * pdim_eff..(db_us + 1) * pdim_eff];
         let mut p_i16 = [0i16; 320];
         let shifts = [4i32, 3, 3, 3, 2];
         for ch in 0..w {
@@ -1710,6 +1744,16 @@ impl Tnn5B {
                 let q = (vals[reg] + (1i16 << (s - 1))) >> s;
                 p_i16[reg * w + ch] = q.saturating_add(drow[reg * w + ch]).clamp(0, top_y);
             }
+            if self.dw_pair {
+                let glob2 = g2[0][ch] + g2[1][ch] + g2[2][ch] + g2[3][ch];
+                let vals2 = [glob2, g2[0][ch], g2[1][ch], g2[2][ch], g2[3][ch]];
+                for reg in 0..5 {
+                    let s = shifts[reg];
+                    let q = (vals2[reg] + (1i32 << (s - 1))) >> s;
+                    p_i16[pdim + reg * w + ch] =
+                        (q + drow[pdim + reg * w + ch] as i32).clamp(0, top_y as i32) as i16;
+                }
+            }
         }
 
         let mut h1_i16 = [0i16; 64];
@@ -1719,9 +1763,9 @@ impl Tnn5B {
         let fg_off = (net * DELTA_BINS + db_us) * self.l1;
         for j in 0..self.l1 {
             let r = net * self.l1 + j;
-            let row = &self.l1_w_i16[r * pdim..(r + 1) * pdim];
+            let row = &self.l1_w_i16[r * pdim_eff..(r + 1) * pdim_eff];
             let mut s = self.l1_b_i32[r];
-            for k in 0..pdim {
+            for k in 0..pdim_eff {
                 s += p_i16[k] as i32 * row[k] as i32;
             }
             let grow = &self.l1_gw_i32[r * self.globals..(r + 1) * self.globals];
@@ -1991,6 +2035,8 @@ impl Tnn5B {
             let mut g1 = z;
             let mut g2 = z;
             let mut g3 = z;
+            let (mut gs0l, mut gs0h, mut gs1l, mut gs1h, mut gs2l, mut gs2h, mut gs3l, mut gs3h) =
+                (z, z, z, z, z, z, z, z);
             let mut sq = 0usize;
             for r in 2..9usize {
                 for c in 2..9usize {
@@ -2020,6 +2066,19 @@ impl Tnn5B {
                         1 => g1 = _mm256_add_epi16(g1, act),
                         2 => g2 = _mm256_add_epi16(g2, act),
                         _ => g3 = _mm256_add_epi16(g3, act),
+                    }
+                    if self.dw_pair {
+                        let a_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(act));
+                        let a_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(act, 1));
+                        let shv = _mm256_set1_epi32(self.sh_y as i32);
+                        let s_lo = _mm256_srlv_epi32(_mm256_mullo_epi32(a_lo, a_lo), shv);
+                        let s_hi = _mm256_srlv_epi32(_mm256_mullo_epi32(a_hi, a_hi), shv);
+                        match *tab.sq_pool_group.get_unchecked(sq) {
+                            0 => { gs0l = _mm256_add_epi32(gs0l, s_lo); gs0h = _mm256_add_epi32(gs0h, s_hi); }
+                            1 => { gs1l = _mm256_add_epi32(gs1l, s_lo); gs1h = _mm256_add_epi32(gs1h, s_hi); }
+                            2 => { gs2l = _mm256_add_epi32(gs2l, s_lo); gs2h = _mm256_add_epi32(gs2h, s_hi); }
+                            _ => { gs3l = _mm256_add_epi32(gs3l, s_lo); gs3h = _mm256_add_epi32(gs3h, s_hi); }
+                        }
                     }
                     sq += 1;
                 }
@@ -2194,7 +2253,7 @@ impl Tnn5B {
 
     /// Generic output-vectorized AVX2 kernel for width=64 shapes (l1 in {32,64}, l2 in {32,64}):
     /// the front-end streams 16-channel halves into an i16 pool array, and L1/L2 run on transposed
-    /// weights (l1_wt_i16/l2_wt_i16) with broadcast input pairs — all outputs stay in <=8 i32
+    /// weights (l1_wt_i16/l2_wt_i16) with broadcast input pairs â€” all outputs stay in <=8 i32
     /// accumulator registers and the pooled vector never pins registers (the w=32 kernel's
     /// pv_lo/pv_hi pattern would need 20 ymm at w=64 and spill on every output pass).
     #[cfg(target_arch = "x86_64")]
@@ -2209,6 +2268,7 @@ impl Tnn5B {
         let w = self.width;
         let halves = w / 16;
         let pdim = POOL_REGIONS * w;
+        let pdim_eff = if self.dw_pair { 2 * pdim } else { pdim };
         let z = _mm256_setzero_si256();
         let top_y = _mm256_set1_epi16(1i16 << self.sh_y);
         let res_sh = _mm_cvtsi32_si128(15 - self.sh_dw as i32);
@@ -2219,7 +2279,7 @@ impl Tnn5B {
         let tab = pat3::tables();
         let mut grid = [_mm256_setzero_si256(); 121];
         let mut p = [0i16; 320];
-        let dp_base = self.dtab_i16.0.as_ptr().add(db_us * pdim) as *const __m256i;
+        let dp_base = self.dtab_i16.0.as_ptr().add(db_us * pdim_eff) as *const __m256i;
 
         for half in 0..halves {
             for r in 0..7usize {
@@ -2248,6 +2308,8 @@ impl Tnn5B {
             let mut g1 = z;
             let mut g2 = z;
             let mut g3 = z;
+            let (mut gs0l, mut gs0h, mut gs1l, mut gs1h, mut gs2l, mut gs2h, mut gs3l, mut gs3h) =
+                (z, z, z, z, z, z, z, z);
             let mut sq = 0usize;
             for r in 2..9usize {
                 for c in 2..9usize {
@@ -2278,6 +2340,19 @@ impl Tnn5B {
                         2 => g2 = _mm256_add_epi16(g2, act),
                         _ => g3 = _mm256_add_epi16(g3, act),
                     }
+                    if self.dw_pair {
+                        let a_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(act));
+                        let a_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(act, 1));
+                        let shv = _mm256_set1_epi32(self.sh_y as i32);
+                        let s_lo = _mm256_srlv_epi32(_mm256_mullo_epi32(a_lo, a_lo), shv);
+                        let s_hi = _mm256_srlv_epi32(_mm256_mullo_epi32(a_hi, a_hi), shv);
+                        match *tab.sq_pool_group.get_unchecked(sq) {
+                            0 => { gs0l = _mm256_add_epi32(gs0l, s_lo); gs0h = _mm256_add_epi32(gs0h, s_hi); }
+                            1 => { gs1l = _mm256_add_epi32(gs1l, s_lo); gs1h = _mm256_add_epi32(gs1h, s_hi); }
+                            2 => { gs2l = _mm256_add_epi32(gs2l, s_lo); gs2h = _mm256_add_epi32(gs2h, s_hi); }
+                            _ => { gs3l = _mm256_add_epi32(gs3l, s_lo); gs3h = _mm256_add_epi32(gs3h, s_hi); }
+                        }
+                    }
                     sq += 1;
                 }
             }
@@ -2296,13 +2371,55 @@ impl Tnn5B {
                 );
                 _mm256_storeu_si256(p.as_mut_ptr().add(reg * w + half * 16) as *mut __m256i, outv);
             }
+            if self.dw_pair {
+                let gs_tot_l = _mm256_add_epi32(_mm256_add_epi32(gs0l, gs1l), _mm256_add_epi32(gs2l, gs3l));
+                let gs_tot_h = _mm256_add_epi32(_mm256_add_epi32(gs0h, gs1h), _mm256_add_epi32(gs2h, gs3h));
+                let gsp: [(__m256i, __m256i); 5] = [
+                    (gs_tot_l, gs_tot_h),
+                    (gs0l, gs0h),
+                    (gs1l, gs1h),
+                    (gs2l, gs2h),
+                    (gs3l, gs3h),
+                ];
+                let offs2 = [4i32, 3, 3, 3, 2];
+                let mut tmp = [0i32; 16];
+                for reg in 0..POOL_REGIONS {
+                    let s = offs2[reg];
+                    let shv = _mm256_set1_epi32(s);
+                    let rnd = _mm256_set1_epi32(1i32 << (s - 1));
+                    let dp = dp_base.add(pdim / 16 + reg * halves + half);
+                    let dvec = _mm256_loadu_si256(dp);
+                    let d_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(dvec));
+                    let d_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(dvec, 1));
+                    let top32 = _mm256_set1_epi32(1i32 << self.sh_y);
+                    let v_lo = _mm256_min_epi32(
+                        _mm256_max_epi32(
+                            _mm256_add_epi32(_mm256_srlv_epi32(_mm256_add_epi32(gsp[reg].0, rnd), shv), d_lo),
+                            _mm256_setzero_si256(),
+                        ),
+                        top32,
+                    );
+                    let v_hi = _mm256_min_epi32(
+                        _mm256_max_epi32(
+                            _mm256_add_epi32(_mm256_srlv_epi32(_mm256_add_epi32(gsp[reg].1, rnd), shv), d_hi),
+                            _mm256_setzero_si256(),
+                        ),
+                        top32,
+                    );
+                    _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, v_lo);
+                    _mm256_storeu_si256(tmp.as_mut_ptr().add(8) as *mut __m256i, v_hi);
+                    for j in 0..16 {
+                        p[pdim + reg * w + half * 16 + j] = tmp[j] as i16;
+                    }
+                }
+            }
         }
 
         // L1 (pdim -> l1) output-vectorized on transposed weights: 8 outputs per i32 accumulator.
         let l1b = self.l1 / 8;
         let mut acc = [_mm256_setzero_si256(); 8];
-        let wt = self.l1_wt_i16.0.as_ptr().add(net * (pdim / 2) * l1b * 16) as *const __m256i;
-        for ip in 0..pdim / 2 {
+        let wt = self.l1_wt_i16.0.as_ptr().add(net * (pdim_eff / 2) * l1b * 16) as *const __m256i;
+        for ip in 0..pdim_eff / 2 {
             let pair = _mm256_set1_epi32((((p[2 * ip + 1] as u16 as u32) << 16) | (p[2 * ip] as u16 as u32)) as i32);
             for ob in 0..l1b {
                 acc[ob] = _mm256_add_epi32(acc[ob], _mm256_madd_epi16(pair, _mm256_loadu_si256(wt.add(ip * l1b + ob))));
@@ -3519,6 +3636,61 @@ mod tests {
         }
     }
 
+    fn build_test_t5b4_bytes(width: usize, l1: usize, l2: usize, nets: usize, seed: u32) -> Vec<u8> {
+        let pdim = 2 * POOL_REGIONS * width;
+        let g = nnfeat::GLOBAL_K3;
+        let mut out = Vec::new();
+        out.extend_from_slice(T5B4_MAGIC);
+        for v in [BORDER_D4_TOTAL as u32, width as u32, l1 as u32, l2 as u32, nets as u32, 1, g as u32] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let push = |out: &mut Vec<u8>, v: &[f32]| {
+            for &x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        push(&mut out, &det_f32(BORDER_D4_TOTAL * width, 1.9, seed));
+        push(&mut out, &det_f32(D4_RADII * width, 1.5, seed + 1));
+        push(&mut out, &det_f32(width, 0.5, seed + 2));
+        push(&mut out, &det_f32(DELTA_BINS * pdim, 1.2, seed + 3));
+        push(&mut out, &det_f32(nets * l1 * pdim, 1.5, seed + 4));
+        push(&mut out, &det_f32(nets * l1, 0.5, seed + 5));
+        push(&mut out, &det_f32(nets * l1 * g, 1.2, seed + 6));
+        push(&mut out, &det_f32(nets * DELTA_BINS * l1, 1.5, seed + 7));
+        push(&mut out, &det_f32(nets * DELTA_BINS * l1, 0.8, seed + 8));
+        push(&mut out, &det_f32(nets * l2 * (2 * l1), 1.5, seed + 9));
+        push(&mut out, &det_f32(nets * l2, 0.5, seed + 10));
+        push(&mut out, &det_f32(nets * 2 * (l1 + l2), 1.5, seed + 11));
+        push(&mut out, &det_f32(nets, 0.4, seed + 12));
+        push(&mut out, &det_f32(nets * 2 * (l1 + l2), 0.6, seed + 13));
+        push(&mut out, &det_f32(nets, 0.3, seed + 14));
+        out
+    }
+
+    #[test]
+    fn t5b4_dw_pair_matches_f32_scalar_avx2() {
+        let boards = rand_boards(64);
+        for (width, l1, l2) in [(32usize, 32usize, 32usize), (32, 64, 32)] {
+            let net = match Tnn5::parse(&build_test_t5b4_bytes(width, l1, l2, 15, 424242)).unwrap() {
+                Tnn5::TrackB(b) => b,
+                _ => unreachable!(),
+            };
+            assert!(net.pair && net.dw_pair && net.globals == nnfeat::GLOBAL_K3);
+            let mut max_diff = 0.0f32;
+            for b in &boards {
+                let fb = net.forward_f32(b);
+                let (ia, da) = net.forward_with_dis(b);
+                let (sa, dsa) = net.forward_int_scalar(b);
+                assert!(
+                    (ia - sa).abs() < 0.25 && (da - dsa).abs() <= 60,
+                    "T5B4 w={width} l1={l1} AVX2 vs scalar mismatch: {ia}/{da} vs {sa}/{dsa}"
+                );
+                max_diff = max_diff.max((fb - ia).abs());
+            }
+            assert!(max_diff < 0.2, "T5B4 w={width} l1={l1} quant diff too large: {max_diff}");
+        }
+    }
+
     /// Lazy incremental 3x3-tuple bench for TrackA (T5A1): absolute-color patterns,
     /// ancestor-XOR dirty mask via one box1 flood, packed [id | swap(id)] LUT.
     /// Verifies bit-exactness vs stateless int path, then times replay + trace search.
@@ -4466,11 +4638,11 @@ mod tests {
     }
 
     /// Free ablations on the champion (569C7220): A. L1/L2/DW clamp-saturation
-    /// histogram per bucket net; B. residual (label_cp − net_cp) ridge R² per
+    /// histogram per bucket net; B. residual (label_cp â’ net_cp) ridge RÂ˛ per
     /// empties band for candidate feature groups the champion does NOT receive
     /// (int28 territory/flip slots 6..26, dest counts 26..29, dual-capture,
     /// enclosure). Reads phoenix_55m_train.tdat strided (champion never
-    /// trained on phoenix bank — held-out for it). Replica forward is asserted
+    /// trained on phoenix bank â€” held-out for it). Replica forward is asserted
     /// bit-equal to TrackB::forward_f32 on every sampled row.
     #[test]
     #[ignore]
@@ -4874,7 +5046,7 @@ mod tests {
             out
         };
         let out_w_new = expand_out(&s.out_w);
-        // dis f32 tensors are not retained on Tnn5B (quantized only) — re-read
+        // dis f32 tensors are not retained on Tnn5B (quantized only) â€” re-read
         // them raw from the source bytes at their T5B1 section offsets.
         let (dis_w_raw, dis_b_raw): (Vec<f32>, Vec<f32>) = if s.has_dis {
             let pdim0 = POOL_REGIONS * w;
@@ -5253,6 +5425,221 @@ mod tests {
         println!("  out_w sq-part learned norm {:.4} rms {:.5} maxabs {:.4}", norm(&sq_out), norm(&sq_out) / (sq_out.len() as f64).sqrt(), sq_out.iter().fold(0f32, |m, &x| m.max(x.abs())));
         println!("  gw cols6..30 learned norm {:.4} rms {:.5} maxabs {:.4}", norm(&gw_new), norm(&gw_new) / (gw_new.len() as f64).sqrt(), gw_new.iter().fold(0f32, |m, &x| m.max(x.abs())));
         println!("  lut delta-rms {:.5}   dw delta-rms {:.5}", rms(&init.lut, &best.lut), rms(&init.dw, &best.dw));
+    }
+
+    /// Replica of TrackB::forward_f32 with an explicit glob vector (knockout
+    /// ablations zero feature groups). Mirrors the pair path; asserted equal
+    /// to tb.forward_f32 by callers on a sample.
+    fn replica_fwd(tb: &Tnn5B, b: &crate::board::Board, glob: &[f32; 30]) -> f32 {
+        let mut idx = [0u16; SQUARES];
+        crate::pat3::extract_49_border_d4(b.me(), b.opp(), &mut idx);
+        let empties = b.empty().count_ones() as usize;
+        let net = (empties * tb.nets / 50).min(tb.nets - 1);
+        let (db_us, _, _) = nnfeat::global_features_int30(b);
+        let w = tb.width;
+        let pdim = POOL_REGIONS * w;
+        let mut x = [[0.0f32; 64]; SQUARES];
+        for sq in 0..SQUARES {
+            let id = idx[sq] as usize;
+            x[sq][..w].copy_from_slice(&tb.lut[id * w..(id + 1) * w]);
+        }
+        let mut pools = [[0.0f32; 64]; POOL_REGIONS];
+        let tab = crate::pat3::tables();
+        for sq in 0..SQUARES {
+            let r0 = (sq / 7) as i32;
+            let c0 = (sq % 7) as i32;
+            let mut rad_sum = [[0.0f32; 64]; D4_RADII];
+            for src in 0..SQUARES {
+                let dr = ((src / 7) as i32 - r0).abs();
+                let dc = ((src % 7) as i32 - c0).abs();
+                let rad = match (dr.min(dc), dr.max(dc)) {
+                    (0, 0) => Some(0),
+                    (0, 1) => Some(1),
+                    (1, 1) => Some(2),
+                    (0, 2) => Some(3),
+                    (1, 2) => Some(4),
+                    (2, 2) => Some(5),
+                    _ => None,
+                };
+                if let Some(ri) = rad {
+                    for c in 0..w {
+                        rad_sum[ri][c] += x[src][c];
+                    }
+                }
+            }
+            let g = tab.sq_pool_group[sq] as usize;
+            for c in 0..w {
+                let mut m = x[sq][c] + tb.dw_b[c];
+                for ri in 0..D4_RADII {
+                    m += tb.dw[ri * w + c] * rad_sum[ri][c];
+                }
+                let y = m.clamp(0.0, 1.0);
+                pools[0][c] += y * (1.0 / 16.0);
+                let gs = if g < 3 { 1.0 / 8.0 } else { 1.0 / 4.0 };
+                pools[1 + g][c] += y * gs;
+            }
+        }
+        let mut p_in = [0.0f32; 320];
+        let drow = &tb.dtab[db_us * pdim..(db_us + 1) * pdim];
+        for reg in 0..POOL_REGIONS {
+            for c in 0..w {
+                let k = reg * w + c;
+                p_in[k] = (pools[reg][c] + drow[k]).clamp(0.0, 1.0);
+            }
+        }
+        let mut h1 = [0.0f32; 64];
+        let fg_off = (net * DELTA_BINS + db_us) * tb.l1;
+        for j in 0..tb.l1 {
+            let r = net * tb.l1 + j;
+            let row = &tb.l1_w[r * pdim..(r + 1) * pdim];
+            let mut s = tb.l1_b[r];
+            for k in 0..pdim {
+                s += row[k] * p_in[k];
+            }
+            let grow = &tb.l1_gw[r * tb.globals..(r + 1) * tb.globals];
+            for k in 0..tb.globals {
+                s += grow[k] * glob[k];
+            }
+            let hc = s.clamp(0.0, 1.0);
+            h1[j] = hc + hc * tb.film_g[fg_off + j] + tb.film_b[fg_off + j];
+        }
+        let mut h1_c = [0.0f32; 64];
+        for j in 0..tb.l1 {
+            h1_c[j] = h1[j].clamp(0.0, 1.0);
+        }
+        let in2 = if tb.pair { 2 * tb.l1 } else { tb.l1 };
+        let mut p1 = [0.0f32; 128];
+        for j in 0..tb.l1 {
+            p1[j] = h1_c[j];
+            if tb.pair {
+                p1[tb.l1 + j] = h1_c[j] * h1_c[j];
+            }
+        }
+        let mut h2 = [0.0f32; 64];
+        for j in 0..tb.l2 {
+            let r = net * tb.l2 + j;
+            let row = &tb.l2_w[r * in2..(r + 1) * in2];
+            let mut s = tb.l2_b[r];
+            for k in 0..in2 {
+                s += row[k] * p1[k];
+            }
+            h2[j] = s.clamp(0.0, 1.0);
+        }
+        if !tb.pair {
+            for j in 0..tb.l1 {
+                p1[j] = h1[j];
+            }
+        }
+        let out2 = if tb.pair { 2 * tb.l2 } else { tb.l2 };
+        let mut p2 = [0.0f32; 128];
+        for j in 0..tb.l2 {
+            p2[j] = h2[j];
+            if tb.pair {
+                p2[tb.l2 + j] = h2[j] * h2[j];
+            }
+        }
+        let orow = &tb.out_w[net * (in2 + out2)..(net + 1) * (in2 + out2)];
+        let mut o = tb.out_b[net];
+        for j in 0..in2 {
+            o += orow[j] * p1[j];
+        }
+        for j in 0..out2 {
+            o += orow[in2 + j] * p2[j];
+        }
+        o
+    }
+
+    /// Â§4.5 knockout ablation on the trained t5b3p_routea1 net: zero each
+    /// globals group at eval, measure Î”MSE (cp) vs label per empties band.
+    /// ~0 cost group = dead input weight (remove/repurpose candidates).
+    #[test]
+    #[ignore]
+    fn tnn5_knockout_bench() {
+        use crate::board::Board;
+        use std::io::{Read, Seek, SeekFrom};
+        let bytes = std::fs::read(r"C:\gitProjects\titanium-ataxx\data\nnue\t5b3p_routea1.tnn").unwrap();
+        let tb = match Tnn5::parse(&bytes).unwrap() {
+            Tnn5::TrackB(b) => b,
+            _ => panic!("expected TrackB"),
+        };
+        assert!(tb.pair && tb.globals == nnfeat::GLOBAL_K3);
+        // (name, zeroed slots)
+        let groups: [(&str, &[usize]); 7] = [
+            ("mob_diff[4]", &[4]),
+            ("reach_diff[3]", &[3]),
+            ("dest[26..30]", &[26, 27, 28, 29]),
+            ("territory[6..22]", &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]),
+            ("flipval[22..26]", &[22, 23, 24, 25]),
+            ("legacy[0..6]", &[0, 1, 2, 3, 4, 5]),
+            ("all30", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]),
+        ];
+        let mut f = std::fs::File::open(r"C:\gitProjects\titanium-ataxx\data\gen_phoenix\phoenix_55m_train.tdat").unwrap();
+        let total = (f.metadata().unwrap().len() / 48) as usize;
+        let target = 60_000usize;
+        let stride = (total / target).max(1);
+        // err[band][variant] sums; variant 0 = base, 1..=7 groups; band 5 = ALL
+        let mut err = [[0f64; 8]; 6];
+        let mut cnt = [0u64; 6];
+        let mut rec = [0u8; 48];
+        let (mut done, mut idx) = (0usize, 0usize);
+        while done < target && idx * stride < total {
+            f.seek(SeekFrom::Start((idx * stride * 48) as u64)).unwrap();
+            f.read_exact(&mut rec).unwrap();
+            idx += 1;
+            let label = f32::from_le_bytes(rec[20..24].try_into().unwrap());
+            if !label.is_finite() || label.abs() >= 98_000.0 {
+                continue;
+            }
+            let occ0 = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+            let occ1 = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+            let b = Board::from_occ(occ0, occ1, 0, rec[40]);
+            let (_, _, glob) = nnfeat::global_features30(&b);
+            let band = (b.empty().count_ones() as usize / 10).min(4);
+            let y = label as f64;
+            let base = replica_fwd(&tb, &b, &glob);
+            if done < 200 {
+                let truth = tb.forward_f32(&b);
+                assert!((base - truth).abs() < 1e-6, "replica mismatch row {idx}: {base} vs {truth}");
+            }
+            let e0 = (400.0 * base as f64 - y).powi(2);
+            err[band][0] += e0;
+            err[5][0] += e0;
+            for (gi, (_, slots)) in groups.iter().enumerate() {
+                let mut g2 = glob;
+                for &s in *slots {
+                    g2[s] = 0.0;
+                }
+                let v = replica_fwd(&tb, &b, &g2);
+                let e = (400.0 * v as f64 - y).powi(2);
+                err[band][gi + 1] += e;
+                err[5][gi + 1] += e;
+            }
+            cnt[band] += 1;
+            cnt[5] += 1;
+            done += 1;
+        }
+        println!("knockout rows={done} (replica asserted vs forward_f32 on first 200)");
+        let names = ["base", "mob_diff[4]", "reach_diff[3]", "dest[26..30]", "territory[6..22]", "flipval[22..26]", "legacy[0..6]", "all30"];
+        print!("  {:<18}", "group (dMSE cp^2)");
+        for bnd in 0..5 {
+            print!("{:>12}", format!("e{}", bnd * 10));
+        }
+        println!("{:>12}", "ALL");
+        for (gi, name) in names.iter().enumerate().skip(1) {
+            print!("  {:<18}", name);
+            for bnd in 0..6 {
+                let base_mse = err[bnd][0] / cnt[bnd].max(1) as f64;
+                let v_mse = err[bnd][gi] / cnt[bnd].max(1) as f64;
+                print!("{:>12.1}", v_mse - base_mse);
+            }
+            println!();
+        }
+        print!("  {:<18}", "base MSE");
+        for bnd in 0..6 {
+            print!("{:>12.0}", err[bnd][0] / cnt[bnd].max(1) as f64);
+        }
+        println!();
+        println!("band counts: {:?}", cnt);
     }
 
     #[test]
