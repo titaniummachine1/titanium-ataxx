@@ -45,13 +45,17 @@ impl Searcher<'_> {
         }
         debug_assert!((ply as usize) < MAX_PLY);
 
-        if BZ {
+        if BZ || ply > 0 {
+            // Botzone oracle: internal search terminal when either side is stuck
+            // (mobile side absorbs all empties). Root (ply 0) is excluded under
+            // classic rules so the current position keeps true pass/move handling;
+            // under BZ the root path in root.rs already owns terminal scoring.
             let (over, hm0, hm1) = b.bz_status();
             if over {
                 self.work_add(|w| w.terminals += 1);
                 return bz_terminal_score_counts(b, hm0, hm1, ply);
             }
-            if ply >= self.bz_max_plies {
+            if BZ && ply >= self.bz_max_plies {
                 self.work_add(|w| w.terminals += 1);
                 self.bz_ply[ply as usize].tainted = true;
                 return bz_terminal_score_counts(b, hm0, hm1, ply);
