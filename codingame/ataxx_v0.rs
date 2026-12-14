@@ -1,5 +1,11 @@
 // CodinGame Ataxx v0 bot (pipeline proof): greedy 1-ply over the referee's legal actions.
 // Board cells: 0 empty, 1 = player0, 2 = player1, 3 = wall. idx = x + y*7, y=0 is rank 1 (bottom).
+// BLOCKER RULE (D2391): '#' is cell 3 here — a distinct non-empty, non-playable state, never
+// read as empty. The v1 champion port must keep the trained equivalent: nnfeat BLOCKER_CODE
+// (261, both perspectives; nnfeat.rs g1_scalar/g1_avx2), with off-board squares simply absent
+// from features. pat3/T5B extraction reads blockers as empty (pat3.rs: "ignoring rare
+// blockers") — do NOT deploy pat3 features on walled boards until the trunk is retrained
+// for blocker-as-outside (Antigravity lane, see HANDOFFS top / DECISIONS D2392-D2393).
 use std::io::{BufRead, Write};
 
 fn parse_sq(b: &[u8]) -> Option<(usize, usize)> {
