@@ -485,6 +485,20 @@ impl Searcher<'_> {
                 root_tainted = iter_tainted;
                 break;
             }
+            if depth == 1 && best_score.abs() >= MATE_BOUND {
+                // Exact terminal tiebreak: at depth 1 with a mate score, prefer
+                // the first clone whose child is actually terminal (bz_over or
+                // capture-all) over a jump. Post-adoption scan avoids PVS scout
+                // bound scores masquerading as exact ties at deeper iterations.
+                if let Some(cm) = root_moves[..n_root].iter().copied().find(|m| {
+                    m.is_clone() && {
+                        let ch = b.make(*m);
+                        ch.bz_over() || ch.occ[1 - b.turn as usize] == 0
+                    }
+                }) {
+                    best_this = Some(cm);
+                }
+            }
             if let Some(m) = best_this {
                 let forgotten_mate = has_completed_iter
                     && result.score >= MATE_BOUND
