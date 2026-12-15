@@ -30,6 +30,10 @@ fn main() -> ExitCode {
     if let Some(p) = flag_str(&args, "--policy") {
         titanium::policy::configure(&p);
     }
+    // --policy2 <FILE>: TPOL8 Policy2 ordering override (hub gate A/B via --test-args)
+    if let Some(p) = flag_str(&args, "--policy2") {
+        std::env::set_var("TI_POLICY2", &p);
+    }
     // --ecache-bits N: eval cache size (log2 entries, default 22 = 32 MB ranked layout; D575/D606)
     if let Some(n) = flag_int(&args, "--ecache-bits") {
         titanium::search::set_ecache_bits(n as usize);

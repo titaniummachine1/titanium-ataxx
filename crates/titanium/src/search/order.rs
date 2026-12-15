@@ -117,7 +117,11 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
                 }
                 if HAS_POLICY {
                     let (p, w) = pol.unwrap();
-                    let z = p.clone_logit_pre(to, flips, tholes, k3_to);
+                    let z = if let Some(p2) = crate::policy::global2() {
+                        p2.logit2(m, flips, tholes, 0)
+                    } else {
+                        p.clone_logit_pre(to, flips, tholes, k3_to)
+                    };
                     sc = sc.saturating_add((z * w) as i32);
                 }
                 list.push_scored(m, sc);
@@ -167,8 +171,13 @@ pub(super) fn gen_and_score_into<const SKIP_TT: bool, const HAS_POLICY: bool>(
                 }
                 if HAS_POLICY {
                     let (p, w) = pol.unwrap();
-                    let j_orig = unsafe { orig_z[fu].assume_init() };
-                    let z = p.jump_finish(j_dest, j_orig);
+                    let z = if let Some(p2) = crate::policy::global2() {
+                        let fh = ((RING1[fu] & empty).count_ones() as usize).min(8);
+                        p2.logit2(m, flips, tholes, fh)
+                    } else {
+                        let j_orig = unsafe { orig_z[fu].assume_init() };
+                        p.jump_finish(j_dest, j_orig)
+                    };
                     sc = sc.saturating_add((z * w) as i32);
                 }
                 list.push_scored(m, sc);

@@ -687,3 +687,101 @@ pub fn bundled() -> Option<&'static Policy> {
 pub fn env_f32(name: &str, default: f32) -> f32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
+
+/// Factorized Policy v2 (TPOL8, SS8c v1): clone = wc.E[dst] + cheap_c;
+/// jump = ws.E[src] + wd.E[dst] + E[src].E[dst] + flipbias + distbias + cheap_j.
+/// Embeddings stored i8 with symmetric scale s (dequantized to f32 at parse);
+/// vectors stored as f32 dequantized values. Loaded only via TI_POLICY2 env.
+pub struct Policy2 {
+    pub emb: Vec<f32>, // [49*8] sq-major, dequantized
+    wc: [f32; 8],
+    ws: [f32; 8],
+    wd: [f32; 8],
+    wcc: [f32; 5],
+    wjc: [f32; 5],
+    flipb: [f32; 9],
+    distb: [f32; 7],
+    bc: f32,
+    bj: f32,
+}
+
+impl Policy2 {
+    pub fn parse(d: &[u8]) -> Result<Policy2, String> {
+        if d.len() < 20 || &d[..5] != b"TPOL8" {
+            return Err("not a TPOL8 file".into());
+        }
+        let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        if (u(5), u(9)) != (8, 5) {
+            return Err(format!("TPOL8 dims {}x{} != 8x5", u(5), u(9)));
+        }
+        let s = f32::from_le_bytes(d[13..17].try_into().unwrap());
+        let want = 20 + 49 * 8 + 4 * (8 * 3 + 5 * 2 + 9 + 7 + 2);
+        if d.len() != want {
+            return Err(format!("TPOL8 has {} bytes, expected {want}", d.len()));
+        }
+        let emb: Vec<f32> = d[20..20 + 49 * 8].iter().map(|&b| b as i8 as f32 * s).collect();
+        let mut p = 20 + 49 * 8;
+        let mut f32s = |n: usize| -> Vec<f32> {
+            let v = d[p..p + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            p += 4 * n;
+            v
+        };
+        let mut wc = [0f32; 8];
+        wc.copy_from_slice(&f32s(8));
+        let mut ws = [0f32; 8];
+        ws.copy_from_slice(&f32s(8));
+        let mut wd = [0f32; 8];
+        wd.copy_from_slice(&f32s(8));
+        let mut wcc = [0f32; 5];
+        wcc.copy_from_slice(&f32s(5));
+        let mut wjc = [0f32; 5];
+        wjc.copy_from_slice(&f32s(5));
+        let mut flipb = [0f32; 9];
+        flipb.copy_from_slice(&f32s(9));
+        let mut distb = [0f32; 7];
+        distb.copy_from_slice(&f32s(7));
+        let bc = f32s(1)[0];
+        let bj = f32s(1)[0];
+        Ok(Policy2 { emb, wc, ws, wd, wcc, wjc, flipb, distb, bc, bj })
+    }
+
+    /// Logit mirroring hub `pol2_train::logit`. `flips`/`tholes` dest features, `fholes` origin empties.
+    #[inline]
+    pub fn logit2(&self, m: crate::board::Move, flips: usize, tholes: usize, fholes: usize) -> f32 {
+        let to = m.to as usize;
+        let ed: Vec<f32> = (0..8).map(|d| self.emb[to * 8 + d]).collect();
+        let cheap = [flips.min(8) as f32 / 8.0, tholes.min(8) as f32 / 8.0, fholes.min(8) as f32 / 8.0, 0.0f32, flips.min(8) as f32 / 8.0];
+        let dot8 = |a: &[f32; 8], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let dot5 = |a: &[f32; 5], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        if m.is_clone() {
+            let mut ch = cheap;
+            ch[3] = 0.5; // cheb(clone)=1
+            return dot8(&self.wc, &ed) + dot5(&self.wcc, &ch) + self.bc;
+        }
+        let from = m.from as usize;
+        let es: Vec<f32> = (0..8).map(|d| self.emb[from * 8 + d]).collect();
+        let (fr, fc) = ((from / 7) as i32, (from % 7) as i32);
+        let (tr, tc) = ((to / 7) as i32, (to % 7) as i32);
+        let cheb = (fr - tr).abs().max(fc - tc).abs();
+        let mut ch = cheap;
+        ch[3] = cheb as f32 / 2.0;
+        let inter: f32 = es.iter().zip(&ed).map(|(x, y)| x * y).sum();
+        dot8(&self.ws, &es) + dot8(&self.wd, &ed) + inter + self.flipb[flips.min(8)] + self.distb[cheb.min(6) as usize] + dot5(&self.wjc, &ch) + self.bj
+    }
+}
+
+/// TI_POLICY2=<path> override (experiments/gates); None = legacy policy path untouched.
+pub fn global2() -> Option<&'static Policy2> {
+    static P2: std::sync::OnceLock<Option<Policy2>> = std::sync::OnceLock::new();
+    P2.get_or_init(|| {
+        let p = std::env::var("TI_POLICY2").ok()?;
+        match std::fs::read(&p).ok().and_then(|d| Policy2::parse(&d).ok()) {
+            Some(x) => Some(x),
+            None => {
+                eprintln!("[policy2] TI_POLICY2={p} unreadable; using legacy policy");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
