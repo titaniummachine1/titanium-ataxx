@@ -21,6 +21,7 @@ pub mod smallnet;
 pub mod tnn5;
 pub mod ttcodec;
 pub mod tuple;
+pub mod tuple32;
 
 pub use board::{
     bit_of, dist_union, infect_direct, infect_via_lut, extract8, jump_union, perft_bb, Board, Move,
