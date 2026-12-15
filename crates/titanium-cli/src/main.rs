@@ -1261,22 +1261,11 @@ fn codingame_cmd(
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-    let nnue_spec = resolve_nnue_spec(&nnue_spec);
-    let owned_nn = match load_nnue_spec(&nnue_spec) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("codingame: nnue: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let tup_spec = eff_tuple_spec(&tup_spec, &nnue_spec);
-    let owned_tup = match load_tuple_preset(&tup_spec) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("codingame: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Squeezed branch: no NNUE/tuple nets are loaded; search/eval.rs
+    // evaluates with the bundled D991 model (d991.rs) instead.
+    let _ = (&nnue_spec, &tup_spec, tup_native);
+    let owned_nn: Option<titanium::nnue::Nnue> = None;
+    let owned_tup: Option<titanium::tuple::TupleTable> = None;
     searcher.set_tuple(owned_tup.as_ref());
     searcher.set_tuple_native(tup_native && owned_tup.is_some());
     searcher.set_nnue(owned_nn.as_ref());
@@ -1297,7 +1286,7 @@ fn codingame_cmd(
         for r in 0..7usize {
             match lines.next() {
                 Some(Ok(s)) => {
-                    let engine_row = 6 - r;
+                    let engine_row = r; // rows arrive top-first (rank 7 first)
                     for (x, ch) in s.trim().chars().take(7).enumerate() {
                         let bit = 1u64 << (engine_row * 7 + x);
                         match ch {

@@ -199,6 +199,7 @@ pub static REACH: [u64; SQUARES] = {
 /// blockers read as empty — standard games have none), packed base-3 over
 /// the 4 cells = 81 patterns per anchor. stm-relative (own/enemy), so one
 /// table serves both colors.
+// codin-strip
 const fn build_block2() -> [[u8; 4]; 36] {
     let mut t = [[0u8; 4]; 36];
     let mut a = 0usize;
@@ -219,6 +220,7 @@ const fn build_block2() -> [[u8; 4]; 36] {
 }
 
 /// The 4 member squares of 2x2-block anchor `a` (0..35, row-major).
+// codin-strip
 pub static BLOCK2: [[u8; 4]; 36] = build_block2();
 
 /// 2x2-block PAIRS for the n-tuple eval (S21): non-overlapping adjacent
@@ -226,6 +228,7 @@ pub static BLOCK2: [[u8; 4]; 36] = build_block2();
 /// Per direction: H 24 ((r,c)+(r,c+2)), V 24 ((r,c)+(r+2,c)),
 /// D1 16 ((r,c)+(r+2,c+2)), D2 16 ((r,c)+(r+2,c-2)). 80 pairs total.
 /// Pair index = first-block idx + 81 * second-block idx (ternary 8-cell).
+// codin-strip
 const fn build_pairs() -> ([[(u8, u8); 24]; 4], [usize; 4]) {
     let mut t = [[(0u8, 0u8); 24]; 4];
     let mut n = [0usize; 4];
@@ -258,12 +261,14 @@ const fn build_pairs() -> ([[(u8, u8); 24]; 4], [usize; 4]) {
 }
 
 /// Adjacent block-anchor pairs per direction (see `build_pairs`).
+// codin-strip
 pub static PAIR_BLOCKS: ([[(u8, u8); 24]; 4], [usize; 4]) = build_pairs();
 
 /// Inverse 2x2 map (S21b, splat forward): per square, the (anchor, base-3
 /// multiplier) pairs of the blocks containing it. Corners sit in 1 block,
 /// edges in 2, interior in 4 — occupancy-driven accumulation touches only
 /// live stones, zero branches, zero shifts.
+// codin-strip
 const fn build_sq_blocks() -> ([[(u8, u8); 4]; 49], [u8; 49]) {
     let mut t = [[(0u8, 0u8); 4]; 49];
     let mut n = [0u8; 49];
@@ -284,6 +289,7 @@ const fn build_sq_blocks() -> ([[(u8, u8); 4]; 49], [u8; 49]) {
 }
 
 /// Per-square (anchor, ternary multiplier) list + count (see above).
+// codin-strip
 pub static SQ_BLOCKS: ([[(u8, u8); 4]; 49], [u8; 49]) = build_sq_blocks();
 
 /// Ternary 2x2-block index for anchor `a`: digit per cell (0 = empty or
@@ -354,6 +360,7 @@ pub const NEIGH_CNT: [u8; SQUARES] = NEIGH_TABLES.1;
 /// bits below `NEIGH_CNT[sq]` so off-board is a permanently-empty padding
 /// slot, and materialization stops at `NEIGH_CNT` — edge squares need no
 /// special casing anywhere.
+// codin-strip
 pub static CONVERT8: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut pat = 0usize;
@@ -367,6 +374,7 @@ pub static CONVERT8: [u8; 256] = {
 /// Enemy pieces converted when landing on `sq`: compact-key LUT + local
 /// materialization through `NEIGH_POS`. Bit-identical to `infect_direct`.
 #[inline]
+// codin-strip
 pub fn infect_via_lut(opp: u64, sq: u8) -> u64 {
     let s = sq as usize;
     let flips = CONVERT8[extract8(opp, sq) as usize];
@@ -391,6 +399,7 @@ pub fn infect_direct(opp: u64, sq: u8) -> u64 {
 /// (from, to) move-pair count for the pieces `bb` on the empty squares
 /// `empty`. One table load + AND + POPCNT per piece.
 #[inline]
+// codin-strip
 fn count_pairs(bb: u64, empty: u64) -> u64 {
     let mut n = 0u64;
     let mut ps = bb;
@@ -412,6 +421,7 @@ fn count_pairs(bb: u64, empty: u64) -> u64 {
 ///
 /// Counts every `(from, to)` move pair — exactly what the `Board`-based
 /// perft counts (enforced by a unit test), just without materializing moves.
+// codin-strip
 pub fn perft_bb(me: u64, opp: u64, block: u64, depth: u32) -> u64 {
     if depth == 0 {
         return 1;
@@ -786,6 +796,7 @@ impl Board {
     /// deduplicated to one representative source: every clone to a given
     /// square yields the identical child position, so search never needs the
     /// extra copies. Jump moves stay one-per-source.
+    // codin-strip
     pub fn legal_moves_dedup_into(&self, list: &mut MoveList) {
         list.clear();
         let me = self.me();
@@ -855,6 +866,7 @@ impl Board {
     /// LUT-driven variant of `make`: the conversion mask comes from the
     /// compact-key `CONVERT8` table instead of a mask AND. Must be
     /// bit-identical to `make` (enforced by tests).
+    // codin-strip
     pub fn make_via_lut(&self, m: Move) -> Board {
         debug_assert!(!m.is_pass());
         let mut next = *self;
@@ -1102,6 +1114,7 @@ impl Board {
 
     /// libataxx-style FEN (rows top->bottom, digit runs, then side and two
     /// counters) for talking UAI to other engines: `6o/7/7/7/7/7/x6 x 0 1`.
+    // codin-strip
     pub fn to_ataxx_fen(&self) -> String {
         let mut rows = Vec::with_capacity(7);
         for r in 0..SIZE {
@@ -1336,6 +1349,7 @@ impl Board {
     }
 
     /// Human-readable ASCII board for the CLI.
+    // codin-strip
     pub fn pretty(&self) -> String {
         let mut s = String::with_capacity(120);
         s.push_str("  a b c d e f g\n");

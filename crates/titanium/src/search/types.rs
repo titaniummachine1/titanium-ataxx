@@ -109,6 +109,7 @@ impl WorkStats {
         self.fp_breaks += o.fp_breaks;
     }
 
+    // codin-strip
     pub fn breakdown(&self, nodes: u64) -> String {
         let cuts = self.terminals
             + self.tt_cuts

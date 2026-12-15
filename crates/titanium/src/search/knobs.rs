@@ -95,6 +95,7 @@ const KNOB_RANGE: [(i32, i32); NKNOB] = [
 static KNOB_TABLE: std::sync::OnceLock<[Knobs; KNOB_BUCKETS]> = std::sync::OnceLock::new();
 
 /// Set process-wide runtime knobs from `name=v` / `name@b=v` comma-separated spec once before search.
+// codin-strip
 pub fn set_knobs(spec: &str) -> Result<(), String> {
     let t = parse_knobs_on(&bundled_knobs(), spec)?;
     KNOB_TABLE
@@ -114,10 +115,12 @@ pub fn bundled_knobs() -> [Knobs; KNOB_BUCKETS] {
     })
 }
 
+// codin-strip
 pub fn parse_knobs(spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
     parse_knobs_on(&[KNOB_DEFAULT; KNOB_BUCKETS], spec)
 }
 
+// codin-strip
 fn parse_knobs_on(base: &[Knobs; KNOB_BUCKETS], spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
     let mut t = *base;
     for item in spec.split(',').map(str::trim).filter(|x| !x.is_empty()) {
@@ -168,6 +171,7 @@ fn parse_knobs_on(base: &[Knobs; KNOB_BUCKETS], spec: &str) -> Result<[Knobs; KN
 }
 
 /// Emit `name@bucket value` lines for `ti spsa`.
+// codin-strip
 pub fn knob_list() -> String {
     let t = knob_table();
     let mut s = String::new();

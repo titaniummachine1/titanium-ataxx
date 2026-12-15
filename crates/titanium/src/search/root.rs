@@ -13,6 +13,7 @@ use crate::board::{Board, Move};
 
 impl Searcher<'_> {
     /// Principal variation reconstructed via read-only TT probes up to `max` plies.
+    // codin-strip
     pub fn pv(&self, b: &Board, first: Option<Move>, max: usize) -> Vec<Move> {
         let cap = max.min(16);
         let mut out = Vec::with_capacity(cap);
@@ -69,10 +70,12 @@ impl Searcher<'_> {
         self.search_gen::<false>(b, limits, &[], &[], false)
     }
 
+    // codin-strip
     pub fn search_bz(&mut self, b: &Board, limits: &SearchLimits) -> SearchResult {
         self.search_gen::<true>(b, limits, &[], &[], false)
     }
 
+    // codin-strip
     pub fn search_excluding(
         &mut self,
         b: &Board,
@@ -82,6 +85,7 @@ impl Searcher<'_> {
         self.search_gen::<false>(b, limits, banned_root, &[], false)
     }
 
+    // codin-strip
     pub fn search_bz_excluding(
         &mut self,
         b: &Board,
@@ -91,6 +95,7 @@ impl Searcher<'_> {
         self.search_gen::<true>(b, limits, banned_root, &[], false)
     }
 
+    // codin-strip
     pub fn search_bz_game(
         &mut self,
         b: &Board,
@@ -576,6 +581,7 @@ impl Searcher<'_> {
     }
 }
 
+// codin-strip
 pub fn best_move(b: &Board, limits: &SearchLimits) -> SearchResult {
     Searcher::with_main_network().search(b, limits)
 }

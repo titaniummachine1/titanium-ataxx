@@ -6,6 +6,7 @@ use crate::board::Board;
 /// Log2 eval-cache slots (2^22 x 8 B = 32 MB default); applied to newly constructed Searchers.
 static ECACHE_BITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(22);
 
+// codin-strip
 pub fn set_ecache_bits(bits: usize) {
     ECACHE_BITS.store(bits.clamp(10, 26), std::sync::atomic::Ordering::Relaxed);
 }
