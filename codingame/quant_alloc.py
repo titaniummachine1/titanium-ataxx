@@ -20,17 +20,21 @@ OPTIONS = [2, 3, 4, 5, 6, 8, 32]
 def parse_tensors(path):
     raw = open(path, "rb").read()
     u = lambda o: struct.unpack_from("<I", raw, o)[0]
-    entries, width, l1, l2, nets, flags, globs = u(4), u(8), u(12), u(16), u(20), u(24), u(28)
+    is_t5b1 = raw[:4] == b"T5B1"
+    entries, width, l1, l2, nets, flags = u(4), u(8), u(12), u(16), u(20), u(24)
+    globs = 6 if is_t5b1 else u(28)
     dw_pair = raw[:4] == b"T5B4"
     pdim = (2 if dw_pair else 1) * 5 * width
+    l2in = l1 if is_t5b1 else 2 * l1
+    outin = (l1 + l2) if is_t5b1 else 2 * (l1 + l2)
     specs = [("lut", entries, width), ("dw", 6, width), ("dw_b", 1, width),
              ("dtab", 25, pdim), ("l1_w", nets * l1, pdim), ("l1_b", 1, nets * l1),
              ("l1_gw", nets * l1, globs), ("film_g", nets * 25, l1), ("film_b", nets * 25, l1),
-             ("l2_w", nets * l2, 2 * l1), ("l2_b", 1, nets * l2),
-             ("out_w", nets, 2 * (l1 + l2)), ("out_b", 1, nets)]
+             ("l2_w", nets * l2, l2in), ("l2_b", 1, nets * l2),
+             ("out_w", nets, outin), ("out_b", 1, nets)]
     if flags & 1:
-        specs += [("dis_w", nets, 2 * (l1 + l2)), ("dis_b", 1, nets)]
-    tensors, p = {}, 32
+        specs += [("dis_w", nets, outin), ("dis_b", 1, nets)]
+    tensors, p = {}, (28 if is_t5b1 else 32)
     for name, rows, cols in specs:
         n = rows * cols
         tensors[name] = (rows, cols, list(struct.unpack_from("<%df" % n, raw, p)))

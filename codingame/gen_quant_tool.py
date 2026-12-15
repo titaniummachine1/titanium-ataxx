@@ -145,13 +145,15 @@ fn main() {
     }
     let raw = std::fs::read(&args[1]).expect("read tnn");
     let magic = &raw[0..4];
-    if magic != b"T5B3" && magic != b"T5B4" {
-        eprintln!("unsupported magic (tool supports T5B3/T5B4): {:?}", magic);
+    if magic != b"T5B1" && magic != b"T5B3" && magic != b"T5B4" {
+        eprintln!("unsupported magic (tool supports T5B1/T5B3/T5B4): {:?}", magic);
         std::process::exit(2);
     }
     let dw_pair = magic == b"T5B4";
-    let (entries, width, l1, l2, nets, flags, globals) =
-        (u32le(&raw, 4), u32le(&raw, 8), u32le(&raw, 12), u32le(&raw, 16), u32le(&raw, 20), u32le(&raw, 24), u32le(&raw, 28));
+    let is_t5b1 = magic == b"T5B1";
+    let (entries, width, l1, l2, nets, flags) =
+        (u32le(&raw, 4), u32le(&raw, 8), u32le(&raw, 12), u32le(&raw, 16), u32le(&raw, 20), u32le(&raw, 24));
+    let globals = if is_t5b1 { 6 } else { u32le(&raw, 28) };
     let has_dis = flags & 1 != 0;
     let pdim_file = if dw_pair { 2 * 5 * width } else { 5 * width };
     let db = 25usize;
@@ -165,17 +167,17 @@ fn main() {
         Spec { name: "l1_gw", rows: nets * l1, cols: globals },
         Spec { name: "film_g", rows: nets * db, cols: l1 },
         Spec { name: "film_b", rows: nets * db, cols: l1 },
-        Spec { name: "l2_w", rows: nets * l2, cols: 2 * l1 },
+        Spec { name: "l2_w", rows: nets * l2, cols: if is_t5b1 { l1 } else { 2 * l1 } },
         Spec { name: "l2_b", rows: 1, cols: nets * l2 },
-        Spec { name: "out_w", rows: nets, cols: 2 * (l1 + l2) },
+        Spec { name: "out_w", rows: nets, cols: if is_t5b1 { l1 + l2 } else { 2 * (l1 + l2) } },
         Spec { name: "out_b", rows: 1, cols: nets },
     ];
     if has_dis {
-        specs.push(Spec { name: "dis_w", rows: nets, cols: 2 * (l1 + l2) });
+        specs.push(Spec { name: "dis_w", rows: nets, cols: if is_t5b1 { l1 + l2 } else { 2 * (l1 + l2) } });
         specs.push(Spec { name: "dis_b", rows: 1, cols: nets });
     }
     let mut tensors: Vec<Vec<f32>> = Vec::new();
-    let mut p = 32usize;
+    let mut p = if is_t5b1 { 28usize } else { 32usize };
     for s in &specs {
         let n = s.rows * s.cols;
         let mut v = vec![0f32; n];
@@ -203,7 +205,7 @@ fn main() {
         }
     }
     let mut packed: Vec<u8> = Vec::new();
-    let mut variant_bytes: Vec<u8> = raw[..32].to_vec();
+    let mut variant_bytes: Vec<u8> = raw[..if is_t5b1 { 28 } else { 32 }].to_vec();
     for (idx, s) in specs.iter().enumerate() {
         let base = pol_get(&policy_text, s.name);
         let row_bits: Vec<u32> = (0..s.rows)
