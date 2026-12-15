@@ -465,14 +465,33 @@ impl Searcher<'_> {
 '''
 
 EVAL_STUB = '''
-use crate::board::Board;
+use crate::board::{box1, reach_union, Board};
+// Native HCE (engine evaluate() fallback path, eval.rs): material + PST + tempo + E2 contact + E4 multicapture.
+// A/B gate 2026-12-15: D991 eval lost -268 Elo / -53% nps vs this fallback, so the squeezed bot ships native HCE.
+const PST49: [i32; 49] = [30,20,10,10,10,20,30,20,10,10,5,10,10,20,10,10,5,0,5,10,10,10,5,0,0,0,5,10,10,10,5,0,5,10,10,20,10,10,5,10,10,20,30,20,10,10,10,20,30];
+fn multicap_pen(b: &Board, side: u8, land: u64) -> i32 {
+    if land == 0 { return 0; }
+    let [p0, p1, p2, p3] = crate::nnfeat::victim_planes(b.occ[side as usize]);
+    let active = land & (p1 | p2 | p3);
+    if active == 0 { return 0; }
+    let extra = (active & p0).count_ones() + 2 * (active & p1).count_ones() + 4 * (active & p2).count_ones() + 8 * (active & p3).count_ones() - active.count_ones();
+    extra as i32 * 20
+}
 pub fn evaluate(b: &Board, _tup: Option<&crate::tuple::TupleTable>, _native: bool) -> i32 {
-    static D991: std::sync::OnceLock<Option<crate::d991::D991Table>> = std::sync::OnceLock::new();
-    let t = D991.get_or_init(crate::d991::D991Table::load);
-    match t {
-        Some(t) => t.eval_cp(b).round().clamp(-30000.0, 30000.0) as i32,
-        None => 0,
-    }
+    let mut pst = 0i32;
+    let mut bb = b.occ[0];
+    while bb != 0 { pst += PST49[bb.trailing_zeros() as usize]; bb &= bb - 1; }
+    let mut bb = b.occ[1];
+    while bb != 0 { pst -= PST49[bb.trailing_zeros() as usize]; bb &= bb - 1; }
+    let mut score = 100 * (b.piece_cnt[0] as i32 - b.piece_cnt[1] as i32) + pst;
+    let land_b = b.empty() & reach_union(b.occ[1]);
+    let land_w = b.empty() & reach_union(b.occ[0]);
+    score -= 15 * (b.occ[0] & box1(land_b)).count_ones() as i32;
+    score += 15 * (b.occ[1] & box1(land_w)).count_ones() as i32;
+    score -= multicap_pen(b, 0, land_b);
+    score += multicap_pen(b, 1, land_w);
+    if b.turn == 0 { score += 150; } else { score -= 150; }
+    if b.turn == 0 { score } else { -score }
 }
 '''
 
@@ -744,13 +763,7 @@ def main():
     parts.append('pub mod ttcodec {\n' + read_stripped('ttcodec.rs') + '\n}\n')
     nnfeat_consts = 'const FILE_A: u64 = 0x0040810204081;\nconst FILE_G: u64 = FILE_A << 6;\nconst FULL: u64 = (1u64 << 49) - 1;\n'
     parts.append('pub mod nnfeat {\n' + nnfeat_consts + victim_slice() + '\n}\n')
-    d991 = open(os.path.join(SRC, 'd991.rs'), encoding='utf-8').read()
-    d991 = delete_fn(d991, 'eval_units')
-    d991 = delete_fn(d991, 'eval_base_units')
-    d991 = '\n'.join(('//' + l.lstrip()[3:] if l.lstrip().startswith('//!') else l) for l in d991.split('\n'))
-    payload = open(os.path.join(SRC, 'd991_payload.rs'), encoding='utf-8').read()
-    d991 = d991.replace('include!("d991_payload.rs");', payload)
-    parts.append('pub mod d991 {\n' + d991 + '\n}\n')
+    # D991 module dropped from extract (native HCE stub wins A/B gate 2026-12-15, -268 Elo for D991)
     parts.append(STUBS)
     parts.append('pub mod search {\n')
     # mod.rs needs manual handling: strip_cfg_test would swallow the items
