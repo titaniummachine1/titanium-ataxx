@@ -311,7 +311,7 @@ DELETE_FNS = {
                  'placement_snap', 'from_uai_position_bz', 'from_uai_position', 'start',
                  'winner', 'stuck_both'],
     'search/root.rs': ['pv', 'search_bz', 'search_excluding', 'search_bz_excluding', 'search_bz_game', 'best_move', 'for_labeling'],
-    'search/knobs.rs': ['parse_knobs_on', 'parse_knobs', 'set_knobs', 'knob_list', 'bundled_knobs', 'knob_table', 'fut_sn_on', 'set_fut_sn'],
+    'search/knobs.rs': ['parse_knobs', 'set_knobs', 'knob_list', 'knob_table', 'fut_sn_on', 'set_fut_sn'],
     'search/tt.rs': ['set_ecache_bits', 'ec2_get', 'ec2_put'],
     'search/types.rs': ['breakdown', 'add'],
     'search/negamax.rs': ['eval_and_reduce_child'],
@@ -387,12 +387,15 @@ def read_stripped(rel):
         txt = delete_call_stmt(txt, 'result.iters.push(IterSnap')
         txt = re.sub(r'^[^\n]*\biters\b[^\n]*\n', '', txt, flags=re.M)
     if rel == 'search/knobs.rs':
-        # bundled table = global defaults (no runtime parse, no include_str)
-        stub = 'pub fn bundled_knobs() -> [Knobs; KNOB_BUCKETS] { [KNOB_DEFAULT; KNOB_BUCKETS] }\n\npub fn knob_table() -> [Knobs; KNOB_BUCKETS] { [KNOB_DEFAULT; KNOB_BUCKETS] }\n\n'
+        # SPSA-tuned bundled table: embed knobs_main.txt spec + keep engine parser (was: defaults-only stub)
+        stub = 'pub fn knob_table() -> [Knobs; KNOB_BUCKETS] { bundled_knobs() }\n\n'
         txt = txt.replace('const KNOB_RANGE', stub + 'const KNOB_RANGE', 1)
-        txt = re.sub(r'const KNOB_RANGE:[\s\S]*?\n\];\n', '', txt, count=1)
-        txt = re.sub(r'pub const KNOB_NAMES:[\s\S]*?\n\];\n', '', txt, count=1)
         txt = re.sub(r'static KNOB_TABLE:[^\n]*\n', '', txt, count=1)
+        _spec_path = os.path.join(SRC, '..', '..', '..', 'data', 'nnue', 'knobs_main.txt')
+        _spec = open(_spec_path, encoding='utf-8').read().strip()
+        assert '"' not in _spec and '\\' not in _spec, 'knobs_main.txt needs escaping'
+        txt = re.sub(r'include_str!\("[^"]*"\)', 'KNOBS_SPEC', txt, count=1)
+        txt = txt.replace('pub fn bundled_knobs()', 'const KNOBS_SPEC: &str = "' + _spec + '";\n\npub fn bundled_knobs()', 1)
     out_lines = []
     for line in txt.split('\n'):
         ls = line.lstrip()

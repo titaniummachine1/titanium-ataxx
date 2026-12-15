@@ -120,7 +120,6 @@ pub fn parse_knobs(spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
     parse_knobs_on(&[KNOB_DEFAULT; KNOB_BUCKETS], spec)
 }
 
-// codin-strip
 fn parse_knobs_on(base: &[Knobs; KNOB_BUCKETS], spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
     let mut t = *base;
     for item in spec.split(',').map(str::trim).filter(|x| !x.is_empty()) {
