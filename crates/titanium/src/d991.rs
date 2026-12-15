@@ -314,7 +314,7 @@ impl D991Table {
         bitpos = (bitpos + 7) / 8 * 8;
         let mut pairs_w = vec![0i8; NCLASS_EXPECTED];
         for w in pairs_w.iter_mut() {
-            *w = take_bits(&raw, &mut bitpos, 5)? as i8;
+            *w = take_bits(&raw, &mut bitpos, 6)? as i8;
         }
         bitpos = (bitpos + 7) / 8 * 8;
         let mut o = bitpos / 8;

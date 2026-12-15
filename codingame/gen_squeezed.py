@@ -39,6 +39,94 @@ def delete_fn(src, name):
     return src[:start] + src[end + 1:]
 
 
+def _match_delim(src, open_pos):
+    pairs = {'{': '}', '(': ')', '[': ']'}
+    open_ch = src[open_pos]
+    close_ch = pairs[open_ch]
+    depth = 0
+    i = open_pos
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '/' and i + 1 < n and src[i + 1] == '/':
+            j = src.find('\n', i)
+            i = n if j == -1 else j
+            continue
+        if c == '/' and i + 1 < n and src[i + 1] == '*':
+            d = 1
+            i += 2
+            while i < n and d:
+                if src[i] == '/' and i + 1 < n and src[i + 1] == '*':
+                    d += 1
+                    i += 2
+                elif src[i] == '*' and i + 1 < n and src[i + 1] == '/':
+                    d -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if c == 'r':
+            m = re.match(r'r(#*)"', src[i:])
+            if m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == '_')):
+                close = '"' + m.group(1)
+                j = src.find(close, i + m.end())
+                i = n if j == -1 else j + len(close)
+                continue
+        if c == '"':
+            i += 1
+            while i < n:
+                if src[i] == '\\':
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    break
+                i += 1
+        elif c == "'":
+            m = re.match(r"'(\\.|[^'\\])'", src[i:])
+            if m:
+                i += m.end()
+                continue
+        elif c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n - 1
+
+
+def delete_item_block(src, pat):
+    m = re.search(pat, src)
+    if not m:
+        print('WARN delete_item_block not found:', pat)
+        return src
+    start = src.rfind('\n', 0, m.start()) + 1
+    while True:
+        prev_end = start
+        prev_start = src.rfind('\n', 0, prev_end - 1) + 1
+        prev = src[prev_start:prev_end].strip()
+        if prev.startswith('///') or prev.startswith('#[') or prev.startswith('//'):
+            start = prev_start
+        else:
+            break
+    brace = src.index('{', m.start())
+    end = _match_delim(src, brace)
+    return src[:start] + src[end + 1:]
+
+
+def delete_call_stmt(src, marker):
+    mi = src.find(marker)
+    if mi == -1:
+        print('WARN delete_call_stmt not found:', marker)
+        return src
+    start = src.rfind('\n', 0, mi) + 1
+    paren = src.index('(', mi)
+    end = _match_delim(src, paren)
+    semi = src.index(';', end)
+    return src[:start] + src[semi + 1:]
+
+
 def _brace_match(src, brace):
     depth = 0
     i = brace
@@ -280,12 +368,24 @@ def read_stripped(rel):
     # setter call sites for deleted net/wiring setters (single-line statements)
     txt = re.sub(r'^[^\n]*\.(?:set_nnue|set_tuple|set_tuple_native|set_policy|set_safety_ms|set_best_sink|set_stop_flag|set_time_source)\([^\n]*\n', '', txt, flags=re.M)
     txt = re.sub(r'small_net,\s*', '', txt)
-    for _nm in ('BzPly', 'K_FUT_DIS', 'K_FUT_DIV', 'K_FUT_EXT', 'K_FUT_MIN', 'K_SN_BIAS', 'K_SN_D1'):
+    for _nm in ('BzPly', 'K_FUT_DIS', 'K_FUT_DIV', 'K_FUT_EXT', 'K_FUT_MIN', 'K_SN_BIAS', 'K_SN_D1', 'IterSnap'):
         txt = re.sub(r'\b' + _nm + r',\s*', '', txt)
         txt = re.sub(r',\s*\b' + _nm + r'\b', '', txt)
     txt = re.sub(r'\bfut_sn_on\(\)', 'false', txt)
+    def _strip_debug(m):
+        parts = [p.strip() for p in m.group(1).split(',') if p.strip() and p.strip() != 'Debug']
+        return '#[derive(' + ','.join(parts) + ')]' if parts else ''
+    txt = re.sub(r'#\[derive\(([^]]*)\)\]', _strip_debug, txt)
+    txt = re.sub(r'#\[allow\([^\]]*\)\]\s*', '', txt)
     txt = re.sub(r'\bfut_sn_on,\s*', '', txt)
     txt = re.sub(r'#\[inline[^\]]*\]\s*', '', txt)
+    if rel == 'search/types.rs':
+        txt = delete_item_block(txt, r'pub struct IterSnap\b')
+        txt = delete_item_block(txt, r'impl Default for IterSnap\b')
+        txt = re.sub(r'^[^\n]*pub iters: Vec<IterSnap>,\n', '', txt, flags=re.M)
+    if rel == 'search/root.rs':
+        txt = delete_call_stmt(txt, 'result.iters.push(IterSnap')
+        txt = re.sub(r'^[^\n]*\biters\b[^\n]*\n', '', txt, flags=re.M)
     if rel == 'search/knobs.rs':
         # bundled table = global defaults (no runtime parse, no include_str)
         stub = 'pub fn bundled_knobs() -> [Knobs; KNOB_BUCKETS] { [KNOB_DEFAULT; KNOB_BUCKETS] }\n\npub fn knob_table() -> [Knobs; KNOB_BUCKETS] { [KNOB_DEFAULT; KNOB_BUCKETS] }\n\n'
@@ -682,6 +782,7 @@ def main():
         mod_rs = delete_fn(mod_rs, fn_name)
     mod_rs = re.sub(r'pub use tt::\{[^}]*\};', 'pub use tt::{pack_eval_dis, unpack_eval_dis, Tt};', mod_rs, flags=re.S)
     mod_rs = mod_rs.replace('pub use root::best_move;\n', '')
+    mod_rs = re.sub(r'\bIterSnap,\s*', '', mod_rs)
     # leaf eval without the disagreement eval-cache layer (ec2): direct raw eval
     mod_rs = delete_fn(mod_rs, 'leaf_eval_with_dis')
     mod_rs = mod_rs.replace('pub(super) fn leaf_eval(&mut self, b: &Board) -> i32 {',
