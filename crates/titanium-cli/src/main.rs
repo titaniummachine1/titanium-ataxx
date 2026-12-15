@@ -38,6 +38,10 @@ fn main() -> ExitCode {
     if let Some(p) = flag_str(&args, "--tuple32") {
         std::env::set_var("TI_TUPLE32", &p);
     }
+    // --tuple22 <FILE>: TPOL22 2x2-tuple eval override (hub gate A/B via --test-args)
+    if let Some(p) = flag_str(&args, "--tuple22") {
+        std::env::set_var("TI_TUPLE22", &p);
+    }
     // --ecache-bits N: eval cache size (log2 entries, default 22 = 32 MB ranked layout; D575/D606)
     if let Some(n) = flag_int(&args, "--ecache-bits") {
         titanium::search::set_ecache_bits(n as usize);

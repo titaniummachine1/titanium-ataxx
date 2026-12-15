@@ -42,6 +42,9 @@ fn multicapture_penalty(b: &Board, side: u8, landings_them: u64) -> i32 {
 /// On the exp/codingame-squeezed branch the D991 model (d991.rs) takes
 /// precedence when loaded: it is the trained HCE+pairs evaluator in cp units.
 pub fn evaluate(b: &Board, tup: Option<&TupleTable>, native_tup: bool) -> i32 {
+    if let Some(t) = crate::tuple22::global_tuple22() {
+        return t.eval_cp(b).round().clamp(-30000.0, 30000.0) as i32;
+    }
     if let Some(t) = crate::tuple32::global_tuple32() {
         return t.eval_cp(b).round().clamp(-30000.0, 30000.0) as i32;
     }
