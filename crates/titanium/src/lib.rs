@@ -21,6 +21,7 @@ pub mod smallnet;
 pub mod tnn5;
 pub mod ttcodec;
 pub mod tuple;
+pub mod mcgs;
 pub mod tuple32;
 
 pub use board::{

@@ -99,14 +99,43 @@ fn main() -> ExitCode {
         ),
         "show" => show_cmd(),
         "genbench" => genbench_cmd(flag_int(&args, "--iters").unwrap_or(200_000) as u64),
-        "serve" => serve_cmd(
-            flag_int(&args, "--tt-bits").unwrap_or(20) as usize,
-            flag_str(&args, "--tuple"),
-            args.iter().any(|x| x == "--tuple-native"),
-            network_flag(&args),
-            max_depth_flag(&args),
-            bz_default(&args),
-        ),
+        "serve" => {
+            let mcgs_on = args.iter().any(|x| x == "--mcgs");
+            let mcgs_params = mcgs_on.then(|| {
+                let mut p = titanium::mcgs::McgsParams::default();
+                if let Some(v) = flag_str(&args, "--mcgs-cpuct").and_then(|s| s.parse().ok()) {
+                    p.cpuct_init = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-fpu").and_then(|s| s.parse().ok()) {
+                    p.fpu_reduction = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-temp").and_then(|s| s.parse().ok()) {
+                    p.policy_temp = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-dis-cpuct").and_then(|s| s.parse().ok()) {
+                    p.dis_cpuct_scale = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-dis-leaf").and_then(|s| s.parse().ok()) {
+                    p.dis_leaf_decay = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-sn-w").and_then(|s| s.parse().ok()) {
+                    p.sn_prior_weight = v;
+                }
+                if let Some(v) = flag_str(&args, "--mcgs-lcb").and_then(|s| s.parse().ok()) {
+                    p.lcb_z = v;
+                }
+                p
+            });
+            serve_cmd(
+                flag_int(&args, "--tt-bits").unwrap_or(20) as usize,
+                flag_str(&args, "--tuple"),
+                args.iter().any(|x| x == "--tuple-native"),
+                network_flag(&args),
+                max_depth_flag(&args),
+                bz_default(&args),
+                mcgs_params,
+            )
+        }
         "codingame" => codingame_cmd(
             flag_int(&args, "--tt-bits").unwrap_or(20) as usize,
             flag_str(&args, "--tuple"),
@@ -1090,9 +1119,11 @@ fn serve_cmd(
     nnue_spec: Option<String>,
     max_depth: u8,
     bz: bool,
+    mcgs_params: Option<titanium::mcgs::McgsParams>,
 ) -> ExitCode {
     let stdin = io::stdin();
     let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+    let mut mcgs = mcgs_params.map(titanium::mcgs::McgsSearcher::new);
     let nnue_spec = resolve_nnue_spec(&nnue_spec);
     let owned_nn = match load_nnue_spec(&nnue_spec) {
         Ok(n) => n,
@@ -1141,6 +1172,9 @@ fn serve_cmd(
             out_line("readyok");
         } else if t == "uainewgame" {
             searcher.reset_for_new_game();
+            if let Some(m) = mcgs.as_mut() {
+                m.reset_for_new_game();
+            }
             bz_snaps.clear();
             respect_401 = false;
         } else if let Some(args) = t.strip_prefix("position ") {
@@ -1196,7 +1230,28 @@ fn serve_cmd(
                         max_nodes: nodes,
                         max_depth: depth as u8,
                     };
-                    let Some(r) = serve_search(&mut searcher, b, &bz_snaps, respect_401, bz, &limits) else {
+                    let Some(r) = (if let Some(m) = mcgs.as_mut() {
+                        if b.game_over() || !b.has_moves(b.turn) {
+                            None
+                        } else {
+                            let use_bz = bz && !b.bz_over();
+                            let mcgs_nn: &titanium::nnue::Nnue = match owned_nn.as_ref() {
+                                Some(n) => n,
+                                None => titanium::nnue::Nnue::bundled_static(),
+                            };
+                            Some(m.search_result(
+                                b,
+                                mcgs_nn,
+                                titanium::policy::global(),
+                                &bz_snaps,
+                                respect_401,
+                                use_bz,
+                                &limits,
+                            ))
+                        }
+                    } else {
+                        serve_search(&mut searcher, b, &bz_snaps, respect_401, bz, &limits)
+                    }) else {
                         return ("0000".to_string(), None);
                     };
                     // mandatory for gate analysis: what the engine thought of the move it played (buffered flush at end)
