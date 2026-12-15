@@ -485,15 +485,16 @@ impl Searcher<'_> {
                 root_tainted = iter_tainted;
                 break;
             }
-            if depth == 1 && best_score.abs() >= MATE_BOUND {
-                // Exact terminal tiebreak: at depth 1 with a mate score, prefer
-                // the first clone whose child is actually terminal (bz_over or
-                // capture-all) over a jump. Post-adoption scan avoids PVS scout
-                // bound scores masquerading as exact ties at deeper iterations.
+            if !BZ && depth == 1 && best_score >= MATE_BOUND {
+                // Exact winning-terminal tiebreak (classic/CodinGame only; BZ stays bit-identical
+                // to 6ded9c7): when depth 1 found a forced win, prefer a clone whose child is a
+                // verified WINNING terminal over a jump so classic playouts fill the board.
+                // Never overwrites a winning move with a losing or drawn terminal clone.
                 if let Some(cm) = root_moves[..n_root].iter().copied().find(|m| {
                     m.is_clone() && {
                         let ch = b.make(*m);
-                        ch.bz_over() || ch.occ[1 - b.turn as usize] == 0
+                        let (over, hm0, hm1) = ch.bz_status();
+                        over && -bz_terminal_score_counts(&ch, hm0, hm1, 1) == best_score
                     }
                 }) {
                     best_this = Some(cm);

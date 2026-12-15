@@ -370,12 +370,27 @@ fn classic_oracle_clone_fill_playout() {
             b = b.make_pass();
             continue;
         }
+        #[cfg(debug_assertions)]
+        let limits = SearchLimits {
+            time: Some(std::time::Duration::from_millis(1000)),
+            max_nodes: None,
+            max_depth: 255,
+        };
+        #[cfg(not(debug_assertions))]
         let limits = SearchLimits {
             time: Some(std::time::Duration::from_millis(100)),
             max_nodes: None,
             max_depth: 255,
         };
         let r = se.search(&b, &limits);
+        #[cfg(debug_assertions)]
+        assert!(
+            r.depth == 1 && r.elapsed.as_millis() < 1000,
+            "search must finish early at depth 1 on oracle terminal, depth={} took {} ms",
+            r.depth,
+            r.elapsed.as_millis()
+        );
+        #[cfg(not(debug_assertions))]
         assert!(
             r.elapsed.as_millis() < 100,
             "search must finish early on oracle terminal, took {} ms",
@@ -411,6 +426,9 @@ fn classic_oracle_white_wall_hole_black_clones_fill() {
     // lands beyond the leaf eval's favour); by depth 6+ / 100 ms it correctly
     // clone-fills instead (CLI sweep: depth10 in 40 ms).
     let mut se = Searcher::with_tt_bits(16);
+    #[cfg(debug_assertions)]
+    let limits = no_time(6);
+    #[cfg(not(debug_assertions))]
     let limits = SearchLimits {
         time: Some(std::time::Duration::from_millis(100)),
         max_nodes: None,
@@ -1293,4 +1311,36 @@ fn smart_lmr_default_parity_and_smoke() {
         let re = s_on.search_bz(&end40, &no_time(40));
         assert!(re.best.is_some(), "end40 bz failed on {spec}");
     }
+}
+
+#[test]
+fn classic_tiebreak_requires_non_bz_and_verified_winning_terminal() {
+    // 1. Winning stuck-opponent board in classic (!BZ): must pick a clone whose child
+    // is a verified winning terminal matching best_score (`+MATE - 1`).
+    let win_s = "oxx....\nxxx....\nxxx....\n.......\n.......\n.......\n......x b";
+    let bw = Board::from_str(win_s).unwrap();
+    let mut se = Searcher::with_tt_bits(16);
+    let rw = se.search(&bw, &no_time(1));
+    let mw = rw.best.expect("classic win best");
+    assert!(rw.score >= MATE - 2000 && mw.is_clone(), "expected winning clone, score={} mv={mw:?}", rw.score);
+    let chw = bw.make(mw);
+    let (over, hm0, hm1) = chw.bz_status();
+    assert!(over && -super::bz::bz_terminal_score_counts(&chw, hm0, hm1, 1) == rw.score);
+
+    // 2. Losing 1-empty board in classic (!BZ): best_score <= -MATE_BOUND
+    // must NOT trigger the winning-clone tiebreak (regression guard for 56fc3e0).
+    let lose_s = "ooooooo\nooooooo\nooooooo\nooooooo\nooooooo\nxoooooo\n.xooooo b";
+    let bl = Board::from_str(lose_s).unwrap();
+    assert_eq!(bl.empty().count_ones(), 1);
+    assert!(bl.has_moves(0));
+    se.reset_for_new_game();
+    let rl = se.search(&bl, &no_time(1));
+    assert!(rl.score <= -(MATE - 2000), "expected losing terminal score, got {}", rl.score);
+    assert!(bl.legal_moves().contains(&rl.best.unwrap()));
+
+    // 3. Under BZ == true, stuck-opponent root is an instant terminal (best == None).
+    se.reset_for_new_game();
+    let rz = se.search_bz(&bw, &no_time(1));
+    assert!(bw.bz_over() && rz.best.is_none(), "expected instant BZ root terminal, got {:?}", rz.best);
+    assert!(rz.score >= MATE - 2000, "expected BZ win score, got {}", rz.score);
 }
