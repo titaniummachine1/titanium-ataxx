@@ -19,6 +19,56 @@ use super::{small_net, Searcher, MATE, MATE_BOUND, MAX_PLY};
 use crate::board::{box1, Board, Move, SQUARES};
 
 impl Searcher<'_> {
+    /// Semi-terminal classic mate score with correct mate distance: the fill oracle
+    /// outcome is known now, but in classic rules the mobile side still has to play the
+    /// formality clone-fills while the stuck side passes. Each clone fills one empty;
+    /// remaining plies = `2*empties - (1 if mobile side is to move else 0)`, or the
+    /// remaining passes (up to 2) when both sides are stuck. Returns ±(MATE - total_ply)
+    /// / 0 exactly like a real classic game-over, WITHOUT running any eval/network, so
+    /// alpha-beta backpropagates normal mate distances (fastest win / slowest loss).
+    pub(super) fn classic_terminal_score(b: &Board, hm0: bool, hm1: bool, ply: u32) -> i32 {
+        let extra = if !hm0 && !hm1 {
+            2u32.saturating_sub(b.passes as u32)
+        } else {
+            let mobile_to_move = if b.turn == 0 { hm0 } else { hm1 };
+            let empties = b.empty().count_ones();
+            2 * empties - u32::from(mobile_to_move)
+        };
+        bz_terminal_score_counts(b, hm0, hm1, ply + extra)
+    }
+
+    /// Is the Botzone fill-oracle value EXACT as a terminal value under classic rules?
+    /// - Both sides stuck: raw counts -> exact.
+    /// - One side stuck: the mobile side can always guarantee the fill outcome by
+    ///   clone-filling (clones never vacate their source). It is exact only when
+    ///   blockers==0 and either the mobile side is strictly ahead under fill-all,
+    ///   or it has NO legal jump whose source lies within Chebyshev distance 2 of a
+    ///   stuck stone. Otherwise a jump that vacates such a square would un-stick the
+    ///   opponent and the classic game could continue (potential escape / missed win).
+    pub(super) fn classic_terminal_exact(b: &Board, hm0: bool, hm1: bool) -> bool {
+        if hm0 == hm1 {
+            return true; // both stuck (over=true means both false): raw counts
+        }
+        if b.blocker_cnt != 0 {
+            return false;
+        }
+        let (fb, fw) = b.bz_counts_from(hm0, hm1);
+        let mobile_ahead = if hm0 { fb > fw } else { fw > fb };
+        if mobile_ahead {
+            return true;
+        }
+        let stuck = if hm0 { b.occ[1] } else { b.occ[0] };
+        let zone = box1(box1(stuck));
+        let mut ml = crate::board::MoveList::new();
+        b.legal_moves_dedup_into(&mut ml);
+        for m in ml.iter() {
+            if !m.is_clone() && ((zone >> m.from) & 1) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
     pub(super) fn negamax<const BZ: bool>(
         &mut self,
@@ -45,24 +95,46 @@ impl Searcher<'_> {
         }
         debug_assert!((ply as usize) < MAX_PLY);
 
-        if BZ || ply > 0 {
-            // Botzone oracle: internal search terminal when either side is stuck
-            // (mobile side absorbs all empties). Root (ply 0) is excluded under
-            // classic rules so the current position keeps true pass/move handling;
-            // under BZ the root path in root.rs already owns terminal scoring.
+        if BZ {
+            // Botzone judge: when either side has no legal moves the game ends
+            // immediately; the stuck side keeps its stones and the mobile side
+            // absorbs every empty square (exact fill oracle).
             let (over, hm0, hm1) = b.bz_status();
             if over {
                 self.work_add(|w| w.terminals += 1);
                 return bz_terminal_score_counts(b, hm0, hm1, ply);
             }
-            if BZ && ply >= self.bz_max_plies {
+            if ply >= self.bz_max_plies {
                 self.work_add(|w| w.terminals += 1);
                 self.bz_ply[ply as usize].tainted = true;
                 return bz_terminal_score_counts(b, hm0, hm1, ply);
             }
-        } else if b.game_over() {
-            self.work_add(|w| w.terminals += 1);
-            return terminal_score(b, ply);
+        } else {
+            // Classic rules: true game end first (wipeout / full board / double pass).
+            if b.game_over() {
+                self.work_add(|w| w.terminals += 1);
+                return terminal_score(b, ply);
+            }
+            if ply > 0 {
+                // Botzone oracle applies only to CHILD nodes under classic rules.
+                let (over, hm0, hm1) = b.bz_status();
+                if over && Self::classic_terminal_exact(b, hm0, hm1) {
+                    self.work_add(|w| w.terminals += 1);
+                    return Self::classic_terminal_score(b, hm0, hm1, ply);
+                }
+                // A side with no legal move passes in classic rules (the other side
+                // keeps playing; two consecutive passes end the game at the child).
+                let stm_hm = if b.turn == 0 { hm0 } else { hm1 };
+                if !stm_hm {
+                    let child = b.make_pass();
+                    self.stack.imp[ply as usize + 1] = 0;
+                    self.stack.prev_to[ply as usize + 1] = 255;
+                    self.stack.pre_eval[ply as usize + 1] = i32::MIN;
+                    self.stack.path_hash[ply as usize + 1] = child.hash;
+                    self.stack.rep_base[ply as usize + 1] = self.stack.rep_base[ply as usize];
+                    return -self.negamax::<false>(&child, -beta, -alpha, depth, ply + 1, true);
+                }
+            }
         }
 
         // Mate distance pruning.

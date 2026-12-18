@@ -1325,7 +1325,11 @@ fn classic_tiebreak_requires_non_bz_and_verified_winning_terminal() {
     assert!(rw.score >= MATE - 2000 && mw.is_clone(), "expected winning clone, score={} mv={mw:?}", rw.score);
     let chw = bw.make(mw);
     let (over, hm0, hm1) = chw.bz_status();
-    assert!(over && -super::bz::bz_terminal_score_counts(&chw, hm0, hm1, 1) == rw.score);
+    assert!(
+        over
+            && Searcher::classic_terminal_exact(&chw, hm0, hm1)
+            && -Searcher::classic_terminal_score(&chw, hm0, hm1, 1) == rw.score
+    );
 
     // 2. Losing 1-empty board in classic (!BZ): best_score <= -MATE_BOUND
     // must NOT trigger the winning-clone tiebreak (regression guard for 56fc3e0).
@@ -1343,4 +1347,123 @@ fn classic_tiebreak_requires_non_bz_and_verified_winning_terminal() {
     let rz = se.search_bz(&bw, &no_time(1));
     assert!(bw.bz_over() && rz.best.is_none(), "expected instant BZ root terminal, got {:?}", rz.best);
     assert!(rz.score >= MATE - 2000, "expected BZ win score, got {}", rz.score);
+}
+
+#[test]
+fn classic_mobile_to_move_with_stuck_opponent_plays_winning_move() {
+    // White boxed into a1 (no legal moves), black mobile to move. In CLASSIC rules the
+    // game is NOT over: black must search its legal moves and play a winning clone-fill
+    // move (jumping a stone next to white would vacate a square and un-stick white).
+    let s = "oxx....
+xxx....
+xxx....
+.......
+.......
+.......
+......x b";
+    let b = Board::from_str(s).unwrap();
+    assert!(b.has_moves(0) && !b.has_moves(1) && !b.game_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(2));
+    assert!(r.nodes > 0, "classic root with legal moves must search");
+    let mv = r.best.expect("classic root must play a move, not return terminal");
+    assert!(mv.is_clone(), "best must be a clone-fill winning move, got {:?} score {}", mv, r.score);
+    assert!(r.score >= MATE - 2000, "winning score expected, got {}", r.score);
+    se.reset_for_new_game();
+    let rb = se.search_bz(&b, &no_time(2));
+    assert_eq!(rb.nodes, 0);
+    assert_eq!(rb.score, MATE);
+    assert!(rb.best.is_none());
+}
+
+#[test]
+fn classic_stuck_side_to_move_passes_into_fill_loss() {
+    let board = ".......
+.......
+.......
+.......
+.ooooo.
+.ooooo.
+.ooxoo. b";
+    let b = Board::from_str(board).unwrap();
+    assert!(!b.has_moves(0) && b.has_moves(1) && !b.game_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(4));
+    assert!(r.best.is_none(), "stuck side has no move and passes");
+    assert!(r.score < 0 && r.score <= -MATE + 2000, "stuck side loses by fill oracle, score {}", r.score);
+    se.reset_for_new_game();
+    let rb = se.search_bz(&b, &no_time(4));
+    assert!(rb.best.is_none() && rb.score < 0);
+}
+
+#[test]
+fn classic_semiterminal_mate_distance_counts_remaining_fill_plies() {
+    // White stuck rows0-1; black mobile rows2-3; rows4-6 empty (21 empties).
+    // Mobile black is strictly ahead by fill-all (35 vs 14). At root (depth 1) a
+    // clone-fill move leaves white stuck with 20 empties: at that semi-terminal
+    // child (white to move, so mobile is not to move) 2*20 = 40 formality plies
+    // remain, plus root ply 1 -> root score MATE - 41 (no eval/network run).
+    let s = "ooooooo
+ooooooo
+xxxxxxx
+xxxxxxx
+.......
+.......
+....... b";
+    let b = Board::from_str(s).unwrap();
+    assert!(b.has_moves(0) && !b.has_moves(1) && !b.game_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(1));
+    let mv = r.best.expect("classic root plays a winning move");
+    assert!(mv.is_clone(), "winning move must clone-fill, got {:?}", mv);
+    assert_eq!(r.score, MATE - 41, "mate distance must include remaining fill plies");
+    se.reset_for_new_game();
+    let rb = se.search_bz(&b, &no_time(1));
+    assert_eq!(rb.nodes, 0);
+    assert_eq!(rb.score, MATE);
+    assert!(rb.best.is_none());
+}
+
+#[test]
+fn classic_losing_mobile_side_is_not_an_instant_oracle_loss() {
+    // White stuck with 28 stones (rows 0-3); black has 14 stones (rows 4-5) and
+    // row 6 is empty. Fill oracle puts black behind (21 vs 28), but in CLASSIC
+    // rules black is mobile to move and can jump row4/5 -> row6, vacating a
+    // square adjacent to white and un-sticking white. Search must NOT declare an
+    // immediate terminal loss at root.
+    let s = "ooooooo
+ooooooo
+ooooooo
+ooooooo
+xxxxxxx
+xxxxxxx
+....... b";
+    let b = Board::from_str(s).unwrap();
+    assert!(b.has_moves(0) && !b.has_moves(1) && !b.game_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(2));
+    assert!(r.nodes > 0, "classic losing mobile side must search for an escape");
+    assert!(r.best.is_some(), "classic mobile side must play a move");
+    assert!(r.score > -MATE + 1000, "must not return immediate terminal oracle loss, score {}", r.score);
+    se.reset_for_new_game();
+    let rb = se.search_bz(&b, &no_time(2));
+    assert_eq!(rb.nodes, 0);
+    assert!(rb.score <= -MATE + 2000, "BZ judge: black mobile absorbs empties and loses, score {}", rb.score);
+    assert!(rb.best.is_none());
+}
+
+#[test]
+fn classic_root_true_game_over_is_terminal() {
+    // Full board: classic game_over is real terminal -> score, no move, 0 nodes.
+    let rows: Vec<String> = (0..7)
+        .map(|r| (0..7).map(|f| if (r + f) % 2 == 0 { 'x' } else { 'o' }).collect())
+        .collect();
+    let s = rows.join("\n") + " b";
+    let b = Board::from_str(&s).unwrap();
+    assert!(b.game_over());
+    let mut se = Searcher::with_tt_bits(16);
+    let r = se.search(&b, &no_time(4));
+    assert_eq!(r.nodes, 0);
+    assert_eq!(r.score, MATE, "black up 25-24 on full board");
+    assert!(r.best.is_none());
 }

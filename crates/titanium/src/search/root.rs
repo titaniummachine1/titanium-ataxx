@@ -1,6 +1,6 @@
 //! Root iterative-deepening search, Botzone rule setup, PV reconstruction, and entrypoints.
 
-use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, BzPly};
+use super::bz::{bz_terminal_score, bz_terminal_score_counts, placement_snap, terminal_score, BzPly};
 use super::knobs::{
     fut_sn_on, knob_bucket, K_ASP_W, K_LMR_HALF, K_LMR_MIN, K_POL, K_ROOT_LMR, K_ROOT_POL,
     K_ROOT_PVS, K_ROOT_TT, K_SLMR_HIST,
@@ -167,6 +167,15 @@ impl Searcher<'_> {
                 result.stopped_by = Some(StopReason::Completed);
                 return result;
             }
+        } else if b.game_over() {
+            // Classic root: true game-over only (wipeout / full board / double pass).
+            // One-side-stuck is NOT terminal at the root; the mobile side must still
+            // search and play a winning move (oracle only on terminal children).
+            result.score = terminal_score(b, 0);
+            result.elapsed = self.elapsed();
+            result.nodes = self.nodes;
+            result.stopped_by = Some(StopReason::Completed);
+            return result;
         }
         self.tt.step_age();
         for side in self.history.iter_mut() {
@@ -493,8 +502,13 @@ impl Searcher<'_> {
                 if let Some(cm) = root_moves[..n_root].iter().copied().find(|m| {
                     m.is_clone() && {
                         let ch = b.make(*m);
-                        let (over, hm0, hm1) = ch.bz_status();
-                        over && -bz_terminal_score_counts(&ch, hm0, hm1, 1) == best_score
+                        if ch.game_over() {
+                            -terminal_score(&ch, 1) == best_score
+                        } else {
+                            let (over, hm0, hm1) = ch.bz_status();
+                            over && Self::classic_terminal_exact(&ch, hm0, hm1)
+                                && -Self::classic_terminal_score(&ch, hm0, hm1, 1) == best_score
+                        }
                     }
                 }) {
                     best_this = Some(cm);
@@ -556,7 +570,8 @@ impl Searcher<'_> {
             if self.stop {
                 break;
             }
-            if (best_score >= MATE_BOUND && u32::from(depth) >= (MATE - best_score) as u32)
+            if (best_score >= MATE_BOUND
+                && (u32::from(depth) >= (MATE - best_score) as u32 || !BZ))
                 || !self.heuristic_used
             {
                 self.stop_reason = StopReason::Completed;
