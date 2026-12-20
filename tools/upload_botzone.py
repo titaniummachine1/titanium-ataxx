@@ -57,10 +57,9 @@ def upload_to_botzone(email: str, password: str, so_bytes: bytes, py_bytes: byte
                 print(f"Upload attempt {attempt} failed: {type(exc).__name__}: {exc}")
             time.sleep(5 * attempt)
 
-    # NOTE (user order 2026-11-21): this script must NEVER touch bot-level settings
-    # (description / opensource / keep_running / simpleio). It uploads files and
-    # creates a new version whose description is only the engine commit. Bot
-    # settings are the owner's manual domain, hands off.
+    # NOTE (user order 2026-12-20, supersedes 2026-11-21): this script must NEVER
+    # touch bot-level settings (opensource / keep_running / simpleio) via modify.
+    # Version description is ALWAYS the GitHub repo link (stable across uploads).
 
     # Step 3: Create Botzone version (Note: description length must be <= 100 chars!)
     print("Creating Botzone version...")
@@ -99,13 +98,7 @@ def main():
             so_bytes = f.read()
     with open(PY_PATH, "rb") as f:
         py_bytes = f.read()
-    # Version description is only the engine commit (user order 2026-11-21).
-    import subprocess
-    try:
-        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-        subj = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-        version_desc = ("main %s %s" % (sha, subj))[:100]
-    except Exception:
-        version_desc = "main"
+    # Version description is always the GitHub repo link (user order 2026-12-20).
+    version_desc = "https://github.com/titaniummachine1/titanium-ataxx"
     res = upload_to_botzone.remote(email, password, so_bytes, py_bytes, version_desc)
     print("Result:", res)
