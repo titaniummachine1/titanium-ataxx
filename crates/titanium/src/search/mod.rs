@@ -22,7 +22,7 @@ pub use knobs::{
     KNOB_BUCKETS, KNOB_DEFAULT, KNOB_NAMES, NKNOB,
 };
 pub use lmr::set_zero_policy_gap;
-pub use root::best_move;
+pub use root::{best_move, set_zero_pol_root_scout};
 pub use tt::{pack_eval_dis, set_ecache_bits, unpack_eval_dis, Tt};
 pub use types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 

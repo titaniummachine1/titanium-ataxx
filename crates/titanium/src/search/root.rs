@@ -11,6 +11,13 @@ use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
 use crate::board::{Board, Move};
 
+/// D3177: configurable scout depth for root zero-policy clamped moves (0/1/2, default 0).
+static ZERO_POL_ROOT_SCOUT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn set_zero_pol_root_scout(d: i32) {
+    ZERO_POL_ROOT_SCOUT.store(d.clamp(0, 2), std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Searcher<'_> {
     /// Principal variation reconstructed via read-only TT probes up to `max` plies.
     pub fn pv(&self, b: &Board, first: Option<Move>, max: usize) -> Vec<Move> {
@@ -341,8 +348,14 @@ impl Searcher<'_> {
                     let killer = kk == rk1 || kk == rk2;
                     let (hf, ht) = hist_key(m);
                     let hist_h = self.history[b.turn as usize][hf][ht];
-                    root_zero_pol[i] =
-                        gap_64 >= super::lmr::zero_policy_gap_64() && !killer && hist_h <= 0;
+                    let stat_h = self.stat_hist[b.turn as usize][hf][ht];
+                    let caps = b.captures(m.to);
+                    let tactical = caps >= 4 || (!m.is_clone() && caps > 0);
+                    root_zero_pol[i] = gap_64 >= super::lmr::zero_policy_gap_64()
+                        && !killer
+                        && hist_h <= 0
+                        && stat_h <= 0
+                        && !tactical;
                 }
             }
         }
@@ -430,7 +443,9 @@ impl Searcher<'_> {
                             }
                         }
                         if root_zero_pol[i] {
-                            scout_depth = 0;
+                            scout_depth = ZERO_POL_ROOT_SCOUT
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                .clamp(0, 2) as u32;
                             self.heuristic_used = true;
                         }
                         score = -self.negamax::<BZ>(

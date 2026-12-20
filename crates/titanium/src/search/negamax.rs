@@ -775,19 +775,21 @@ impl Searcher<'_> {
                     node_dis,
                     is_killer,
                 );
-                let hist_h = if slmr_hist_w > 0 {
+                let hist_h = {
                     let (hf, ht) = order::hist_key(m);
                     self.history[b.turn as usize][hf][ht]
-                } else {
-                    0
                 };
-                // D3161: a move with ~0% policy prior (logit gap >= 8, saturated at 512)
-                // gets maximum LMR reduction (new_depth = 1) unless a non-policy signal
-                // (killer, positive stat-history or positive move history) overrides policy.
+                let caps = b.captures(m.to);
+                // D3177 tactical guard: never collapse capturing/tactical moves to depth 1.
+                let tactical = caps >= 4 || (!m.is_clone() && caps > 0);
+                // D3161/D3177: ~0% policy prior moves get maximum LMR reduction unless
+                // PV, killer, positive stat/history, or a capture/tactical move overrides.
                 let r = if logit_gap_64 >= super::lmr::zero_policy_gap_64()
+                    && !is_pv
                     && !is_killer
                     && stat_h <= 0
                     && hist_h <= 0
+                    && !tactical
                 {
                     depth as i32 - 1
                 } else {
