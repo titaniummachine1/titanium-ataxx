@@ -55,6 +55,18 @@ impl Default for IterSnap {
     }
 }
 
+/// Per-iteration root telemetry (D3188): depth-matched root move scores, best move,
+/// nodes and exact flag from one normal search (no extra searches).
+#[derive(Clone, Debug, Default)]
+pub struct RootDepthTrace {
+    pub depth: u8,
+    pub best: Option<Move>,
+    pub score: i32,
+    pub nodes: u64,
+    pub exact: bool,
+    pub moves: Vec<(Move, i32)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchResult {
     pub best: Option<Move>,
@@ -64,6 +76,12 @@ pub struct SearchResult {
     pub elapsed: Duration,
     pub stopped_by: Option<StopReason>,
     pub iters: Vec<IterSnap>,
+    /// Per-move root scores (side-to-move POV cp) from the last completed iteration.
+    pub root_scores: Vec<(Move, i32)>,
+    /// True iff every entry in `root_scores` was evaluated without sibling fail-low clamping.
+    pub root_scores_exact: bool,
+    /// Per-depth root telemetry when enabled (experiment/tuning only; empty by default).
+    pub root_trace: Vec<RootDepthTrace>,
 }
 
 /// Node/eval breakdown counters collected during one search.

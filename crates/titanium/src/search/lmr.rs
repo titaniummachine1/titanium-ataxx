@@ -6,25 +6,6 @@ use std::sync::OnceLock;
 
 pub(super) const STAT_HIST_MAX: i32 = 16_384;
 
-/// Zero-policy logit-gap threshold in 1/64-logit units (D3161; env or CLI override for sweep).
-static ZERO_POLICY_GAP_64: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(512);
-
-pub fn set_zero_policy_gap(g: i32) {
-    ZERO_POLICY_GAP_64.store(g.clamp(64, 512), std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(super) fn zero_policy_gap_64() -> i32 {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        if let Ok(v) = std::env::var("TI_ZERO_POL_GAP") {
-            if let Ok(g) = v.parse::<i32>() {
-                set_zero_policy_gap(g);
-            }
-        }
-    });
-    ZERO_POLICY_GAP_64.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 fn ln_table() -> &'static [[i32; 64]; 64] {
     static TBL: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
     TBL.get_or_init(|| {
@@ -41,10 +22,8 @@ fn ln_table() -> &'static [[i32; 64]; 64] {
 
 #[derive(Clone, Copy)]
 pub(super) struct SmartLmrParams {
-    pub(super) mode: i32,
     pub(super) base: i32,
     pub(super) div: i32,
-    pub(super) half: i32,
     pub(super) pol: i32,
     pub(super) hist: i32,
     pub(super) pv: i32,
@@ -68,14 +47,9 @@ pub(super) fn smart_reduction(
     node_dis: i32,
     is_killer: bool,
 ) -> i32 {
-    let mut r_fp = if p.mode == 1 {
-        let div_eff = p.div.max(1) + depth.saturating_sub(9) as i32 * p.dsoft;
-        let base_ln = ln_table()[depth.min(63) as usize][move_idx.min(63)];
-        p.base + (base_ln * 100) / div_eff
-    } else {
-        let i = move_idx as i32;
-        p.base + (depth as i32 * 64 * i) / (p.half.max(1) + i)
-    };
+    let div_eff = p.div.max(1) + depth.saturating_sub(9) as i32 * p.dsoft;
+    let base_ln = ln_table()[depth.min(63) as usize][move_idx.min(63)];
+    let mut r_fp = p.base + (base_ln * 100) / div_eff;
     r_fp += (logit_gap_64 * p.pol) >> 6;
     r_fp -= (stat_h as i32 * p.hist) >> 13;
     if is_pv {

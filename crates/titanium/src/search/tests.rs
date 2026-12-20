@@ -7,7 +7,7 @@ use crate::board::RING1;
 
 #[test]
 fn bundled_knob_table_is_the_tuned_one() {
-    // D1369: the shipped per-stage table parses, is complete (17 knobs x 16 buckets) and differs from the plain constants.
+    // D1369/D47: the shipped per-stage table parses, is complete (48 knobs x 32 buckets) and differs from the plain constants.
     let t = bundled_knobs();
     assert!(t.iter().any(|k| *k != KNOB_DEFAULT));
     assert_eq!(t[0].v[K_RFP], 232); // rfp1@0 of theta_800
@@ -25,7 +25,7 @@ fn knob_spec_parses_and_refuses() {
     assert_eq!(t[4].v[K_RFP], RFP_MARGINS[0]);
     assert!(parse_knobs("nope=1").is_err());
     assert!(parse_knobs("fut_div=0").is_err());
-    assert!(parse_knobs("rfp1@16=1").is_err());
+    assert!(parse_knobs("rfp1@32=1").is_err());
     assert!(parse_knobs("pc_r=6").is_err());
     assert_eq!(bundled_knobs()[0].v[K_SN_D1], 55);
     assert_eq!(bundled_knobs()[0].v[K_SN_BIAS], 75);
@@ -36,20 +36,16 @@ fn knob_spec_parses_and_refuses() {
     assert_eq!(z[0].v[K_SN_BIAS], 0);
     assert!(parse_knobs("sn_d1=501").is_err());
     assert!(parse_knobs("sn_bias=301").is_err());
-    let ext = parse_knobs("imp_rfp=60,imp_lmr=8,lmr_hist=50,lmr_pv=1,cont_hist=4,asp_w=40,root_pvs=1").unwrap();
+    let ext = parse_knobs("imp_rfp=60,asp_w=40,root_pvs=1").unwrap();
     assert_eq!(ext[0].v[K_IMP_RFP], 60);
-    assert_eq!(ext[0].v[K_IMP_LMR], 8);
-    assert_eq!(ext[0].v[K_LMR_HIST], 50);
-    assert_eq!(ext[0].v[K_LMR_PV], 1);
-    assert_eq!(ext[0].v[K_CONT_HIST], 4);
     assert_eq!(ext[0].v[K_ASP_W], 40);
     assert_eq!(ext[0].v[K_ROOT_PVS], 1);
-    assert!(parse_knobs("lmr_pv=2").is_err());
+    assert!(parse_knobs("imp_lmr=8").is_err());
     assert!(parse_knobs("root_pvs=2").is_err());
     assert!(parse_knobs("imp_rfp=1001").is_err());
-    assert_eq!(knob_bucket(49), 15);
+    assert_eq!(knob_bucket(49), 31);
     assert_eq!(knob_bucket(0), 0);
-    assert_eq!(knob_bucket(4), 1);
+    assert_eq!(knob_bucket(4), 2);
 }
 use crate::board::Board;
 
@@ -1018,8 +1014,8 @@ fn gen_and_score_matches_reference() {
 
             // Check SKIP_TT = true (all non-TT moves in identical order with identical scores)
             match active_pol {
-                Some(p) => gen_and_score_into::<true, true>(&b, &mut new_list, tt_mv, ply, &killers, &history, None, Some((p.head(&b), pol_w))),
-                None => gen_and_score_into::<true, false>(&b, &mut new_list, tt_mv, ply, &killers, &history, None, None),
+                Some(p) => gen_and_score_into::<true, true>(&b, &mut new_list, tt_mv, ply, &killers, &history, Some((p.head(&b), pol_w))),
+                None => gen_and_score_into::<true, false>(&b, &mut new_list, tt_mv, ply, &killers, &history, None),
             }
             let expected_skip: Vec<(Move, i32)> = expected.iter().copied().enumerate().filter(|(i, _)| Some(*i) != tt_pos).map(|(_, v)| v).collect();
             let actual_skip: Vec<(Move, i32)> = (0..new_list.len()).map(|i| (new_list.move_at(i), new_list.score_at(i))).collect();
@@ -1027,7 +1023,7 @@ fn gen_and_score_matches_reference() {
 
             // Check SKIP_TT = false (TT swapped to index 0)
             if mode == 0 {
-                gen_and_score_into::<false, false>(&b, &mut new_list, tt_mv, ply, &killers, &history, None, None);
+                gen_and_score_into::<false, false>(&b, &mut new_list, tt_mv, ply, &killers, &history, None);
                 let mut expected_noskip = expected.clone();
                 if let Some(tp) = tt_pos {
                     if tp != 0 {
@@ -1121,9 +1117,9 @@ fn refactor_bit_identical_to_origin_main() {
             w.sn_bounds,
         )
     };
-    assert_eq!(snap(&r0, w0), (2178, 34, Some((48, 40)), 554, 0, 83, 581, 1279));
-    assert_eq!(snap(&rb, wb), (2178, 34, Some((48, 40)), 554, 0, 83, 581, 1279));
-    assert_eq!(snap(&rm, wm), (1991, 36, Some((3, 5)), 686, 1, 74, 683, 1186));
+    assert_eq!(snap(&r0, w0), (1853, 34, Some((48, 40)), 494, 2, 70, 603, 1034));
+    assert_eq!(snap(&rb, wb), (1853, 34, Some((48, 40)), 494, 2, 70, 603, 1034));
+    assert_eq!(snap(&rm, wm), (1916, 27, Some((3, 5)), 642, 1, 36, 701, 1161));
 }
 
 #[test]
@@ -1147,7 +1143,7 @@ fn exp_search_knobs_default_zero_and_enabled_smoke() {
 
     let mut s_on = Searcher::with_tt_bits_unconfigured(16);
     s_on.set_nnue(Some(&nn));
-    s_on.knobs = parse_knobs("imp_rfp=60,imp_lmr=8,lmr_hist=50,lmr_pv=1,cont_hist=4,asp_w=40,root_pvs=1").unwrap();
+    s_on.knobs = parse_knobs("imp_rfp=60,asp_w=40,root_pvs=1").unwrap();
     let rc = s_on.search(&b, &lim);
     assert!(rc.best.is_some() && rc.depth == 5);
     s_on.reset_for_new_game();
@@ -1235,10 +1231,8 @@ fn smart_lmr_default_parity_and_smoke() {
 
     // Monotonicity checks on smart_reduction + depth softening & relative cap.
     let base_p = super::lmr::SmartLmrParams {
-        mode: 1,
         base: 16,
         div: 240,
-        half: 47,
         pol: 28,
         hist: 64,
         pv: 64,

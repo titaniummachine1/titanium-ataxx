@@ -10,12 +10,19 @@ use super::tt::{score_to_tt, FLAG_EXACT};
 use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
 use crate::board::{Board, Move};
+use crate::search::types::RootDepthTrace;
 
-/// D3177: configurable scout depth for root zero-policy clamped moves (0/1/2, default 0).
-static ZERO_POL_ROOT_SCOUT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static ROOT_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn set_zero_pol_root_scout(d: i32) {
-    ZERO_POL_ROOT_SCOUT.store(d.clamp(0, 2), std::sync::atomic::Ordering::Relaxed);
+pub fn set_root_trace(on: bool) {
+    ROOT_TRACE_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// D3170: root-LMR halflife override (0 = tuned K_LMR_HALF knob).
+static ROOT_LMR_HALF_OVERRIDE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn set_root_lmr_half(h: i32) {
+    ROOT_LMR_HALF_OVERRIDE.store(h.max(0), std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Searcher<'_> {
@@ -130,7 +137,7 @@ impl Searcher<'_> {
         self.stop = false;
         self.stop_reason = StopReason::Completed;
         self.node_limit = limits.max_nodes;
-        self.fut_sn = fut_sn_on();
+        self.fut_sn = self.fut_sn_override.unwrap_or_else(fut_sn_on);
         self.tt.root_empties = b.empty().count_ones() as u8;
         let safety_margin_ms = self.safety_ms;
         self.deadline_ms = limits
@@ -192,11 +199,6 @@ impl Searcher<'_> {
                 }
             }
         }
-        for row in self.cont_hist.iter_mut() {
-            for h in row.iter_mut() {
-                *h = ((*h as i32 * 3) / 4) as i16;
-            }
-        }
         if self.knobs.iter().any(|k| k.v[K_SLMR_HIST] > 0) {
             for side in self.stat_hist.iter_mut() {
                 for row in side.iter_mut() {
@@ -207,9 +209,9 @@ impl Searcher<'_> {
             }
         }
         let root_kbi = knob_bucket(b.empty().count_ones());
-        let root_pol = self.knobs[root_kbi].v[K_ROOT_POL] > 0;
-        let root_lmr = self.knobs[root_kbi].v[K_ROOT_LMR] > 0;
-        let root_tt_store = self.knobs[root_kbi].v[K_ROOT_TT] > 0;
+        let root_pol = self.knob_at(root_kbi, limits.max_depth as u32).v[K_ROOT_POL] > 0;
+        let root_lmr = self.knob_at(root_kbi, limits.max_depth as u32).v[K_ROOT_LMR] > 0;
+        let root_tt_store = self.knob_at(root_kbi, limits.max_depth as u32).v[K_ROOT_TT] > 0;
         let root_tt = self.tt.probe_e(b.hash, b.empty().count_ones() as u8);
         let tt_mv = root_tt.map(|e| e.mv).unwrap_or(0);
         {
@@ -223,17 +225,18 @@ impl Searcher<'_> {
                 None
             };
             let (kill, hist) = (&self.killers, &self.history);
+            let pol_k = self.knob_at(root_kbi, limits.max_depth as u32).v[K_POL];
             let root = &mut self.stack.lists[0];
             if let Some(pol) = active_pol {
-                let k = self.knobs[root_kbi].v[K_POL];
+                let k = pol_k;
                 let w = if k == 100 {
                     self.pol_w
                 } else {
                     self.pol_w * k as f32 / 100.0
                 };
-                gen_and_score_into::<false, true>(b, root, tt_mv, 0, kill, hist, None, Some((pol.head(b), w)));
+                gen_and_score_into::<false, true>(b, root, tt_mv, 0, kill, hist, Some((pol.head(b), w)));
             } else {
-                gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None, None);
+                gen_and_score_into::<false, false>(b, root, tt_mv, 0, kill, hist, None);
             }
         }
         let n_root = self.stack.lists[0].len();
@@ -313,59 +316,20 @@ impl Searcher<'_> {
                 result.score = entry.score;
             }
         }
-
-        // D3161 root zero-policy clamp: moves whose policy logit is >= 8 below the best
-        // root policy logit (essentially 0% prior) get maximum root LMR reduction unless
-        // they are killers or have positive history.
-        let mut root_zero_pol = [false; 256];
-        {
-            let active_pol = if root_pol && self.nnue.is_some() {
-                if self.pol_explicit {
-                    self.policy
-                } else {
-                    self.owned_policy.as_ref()
-                }
-            } else {
-                None
-            };
-            if let Some(pol) = active_pol {
-                let head = pol.head(b);
-                let mut kc = crate::policy::KCache::new();
-                let mut logits = [0f32; 256];
-                let mut best_z = f32::NEG_INFINITY;
-                for i in 0..n_root {
-                    let z = head.logit_k(b, root_moves[i], &mut kc);
-                    logits[i] = z;
-                    if z > best_z {
-                        best_z = z;
-                    }
-                }
-                let (rk1, rk2) = self.killers[0];
-                for i in 0..n_root {
-                    let m = root_moves[i];
-                    let gap_64 = ((best_z - logits[i]) * 64.0) as i32;
-                    let kk = kill_key(m);
-                    let killer = kk == rk1 || kk == rk2;
-                    let (hf, ht) = hist_key(m);
-                    let hist_h = self.history[b.turn as usize][hf][ht];
-                    let stat_h = self.stat_hist[b.turn as usize][hf][ht];
-                    let caps = b.captures(m.to);
-                    let tactical = caps >= 4 || (!m.is_clone() && caps > 0);
-                    root_zero_pol[i] = gap_64 >= super::lmr::zero_policy_gap_64()
-                        && !killer
-                        && hist_h <= 0
-                        && stat_h <= 0
-                        && !tactical;
-                }
-            }
-        }
-
+        let mut iter_scores: Vec<(Move, i32)> = Vec::with_capacity(n_root);
         let mut has_completed_iter = false;
         result.iters = Vec::with_capacity(24);
-        let asp_w = self.knobs[root_kbi].v[K_ASP_W];
-        let root_pvs = self.knobs[root_kbi].v[K_ROOT_PVS] > 0;
-        let root_lmr_min = self.knobs[root_kbi].v[K_LMR_MIN] as usize;
-        let root_lmr_half = self.knobs[root_kbi].v[K_LMR_HALF];
+        let asp_w = self.knob_at(root_kbi, limits.max_depth as u32).v[K_ASP_W];
+        let root_pvs = self.knob_at(root_kbi, limits.max_depth as u32).v[K_ROOT_PVS] > 0;
+        let root_lmr_min = self.knob_at(root_kbi, limits.max_depth as u32).v[K_LMR_MIN] as usize;
+        let root_lmr_half = {
+            let ov = ROOT_LMR_HALF_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if ov > 0 {
+                ov
+            } else {
+                self.knob_at(root_kbi, limits.max_depth as u32).v[K_LMR_HALF]
+            }
+        };
         self.stack.static_evals[0] = i32::MIN;
         self.stack.prev_to[0] = 255;
         self.stack.excluded_mv.fill(0);
@@ -387,12 +351,15 @@ impl Searcher<'_> {
             };
             let mut best_this = None;
             let mut best_score = i32::MIN;
+            let root_scores_exact_this: bool;
             let root_tainted: bool;
             let rfh: u8;
             let mut fh_fallback: Option<(Move, i32)> = None;
             self.stack.path_hash[0] = b.hash;
             self.stack.rep_base[0] = 0;
             loop {
+                iter_scores.clear();
+                let mut iter_has_fail_low = false;
                 if BZ {
                     self.bz_banned.clear();
                     self.bz_ply[0] = BzPly::default();
@@ -442,12 +409,6 @@ impl Searcher<'_> {
                                 self.heuristic_used = true;
                             }
                         }
-                        if root_zero_pol[i] {
-                            scout_depth = ZERO_POL_ROOT_SCOUT
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                .clamp(0, 2) as u32;
-                            self.heuristic_used = true;
-                        }
                         score = -self.negamax::<BZ>(
                             &child,
                             (-alpha - 1).max(-INF),
@@ -489,6 +450,10 @@ impl Searcher<'_> {
                     if self.stop {
                         break;
                     }
+                    iter_scores.push((m, score));
+                    if i > 0 && score <= alpha {
+                        iter_has_fail_low = true;
+                    }
                     if BZ && self.bz_ply[1].tainted {
                         iter_tainted = true;
                     }
@@ -516,6 +481,7 @@ impl Searcher<'_> {
                 if self.stop {
                     rfh = iter_rfh;
                     root_tainted = iter_tainted;
+                    root_scores_exact_this = false;
                     if iter_best.is_some() {
                         best_this = iter_best;
                         best_score = iter_best_score;
@@ -551,6 +517,7 @@ impl Searcher<'_> {
                 best_score = iter_best_score;
                 rfh = iter_rfh;
                 root_tainted = iter_tainted;
+                root_scores_exact_this = !iter_has_fail_low && !iter_scores.is_empty();
                 break;
             }
             if !BZ && depth == 1 && best_score >= MATE_BOUND {
@@ -600,6 +567,22 @@ impl Searcher<'_> {
                         pv,
                         pv_len,
                     });
+                    if !self.stop {
+                        // Only a fully searched iteration publishes complete per-move scores;
+                        // a stop-aborted partial iteration keeps the last completed set.
+                        result.root_scores.clone_from(&iter_scores);
+                        result.root_scores_exact = root_scores_exact_this;
+                        if ROOT_TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                            result.root_trace.push(RootDepthTrace {
+                                depth,
+                                best: Some(m),
+                                score: if adopt { best_score } else { result.score },
+                                nodes: self.nodes,
+                                exact: root_scores_exact_this,
+                                moves: iter_scores.clone(),
+                            });
+                        }
+                    }
                 }
                 if !self.stop {
                     has_completed_iter = true;

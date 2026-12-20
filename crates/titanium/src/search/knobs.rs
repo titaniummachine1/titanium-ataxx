@@ -12,20 +12,20 @@ const PC_R: u32 = 3;
 const PC_T: i32 = 140;
 const PC_K: i32 = 32;
 
-/// Search parameters indexed per NNUE empties bucket (`empties * 16 / 50`).
+/// Search parameters indexed per NNUE empties bucket (`empties * 32 / 50`, LAWS D47).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Knobs {
     pub v: [i32; NKNOB],
 }
 
-pub const KNOB_BUCKETS: usize = 16;
-pub const NKNOB: usize = 48;
+pub const KNOB_BUCKETS: usize = 32;
+pub const NKNOB: usize = 44;
 
 pub const KNOB_NAMES: [&str; NKNOB] = [
     "rfp1", "rfp2", "rfp3", "rfp4", "rfp_dis", "iir", "pc_d", "pc_r", "pc_t", "pc_k", "lmr_min",
     "lmr_half", "fut_min", "fut_div", "fut_dis", "fut_ext", "pol", "lmp1", "lmp2", "lmp3", "fp_d",
-    "fp_base", "fp_mul", "fp_min", "sn_d1", "sn_bias", "imp_rfp", "imp_lmr", "lmr_hist", "lmr_pv",
-    "cont_hist", "asp_w", "root_pvs", "root_pol", "root_lmr", "root_tt", "se_d", "se_m",
+    "fp_base", "fp_mul", "fp_min", "sn_d1", "sn_bias", "imp_rfp",
+    "asp_w", "root_pvs", "root_pol", "root_lmr", "root_tt", "se_d", "se_m",
     "slmr", "slmr_base", "slmr_div", "slmr_pol", "slmr_hist", "slmr_pv", "slmr_imp", "slmr_dis",
     "slmr_dsoft", "slmr_cap",
 ];
@@ -52,33 +52,29 @@ pub(super) const K_FP_MIN: usize = 23;
 pub(super) const K_SN_D1: usize = 24;
 pub(super) const K_SN_BIAS: usize = 25;
 pub(super) const K_IMP_RFP: usize = 26;
-pub(super) const K_IMP_LMR: usize = 27;
-pub(super) const K_LMR_HIST: usize = 28;
-pub(super) const K_LMR_PV: usize = 29;
-pub(super) const K_CONT_HIST: usize = 30;
-pub(super) const K_ASP_W: usize = 31;
-pub(super) const K_ROOT_PVS: usize = 32;
-pub(super) const K_ROOT_POL: usize = 33;
-pub(super) const K_ROOT_LMR: usize = 34;
-pub(super) const K_ROOT_TT: usize = 35;
-pub(super) const K_SE_D: usize = 36;
-pub(super) const K_SE_M: usize = 37;
-pub(super) const K_SLMR: usize = 38;
-pub(super) const K_SLMR_BASE: usize = 39;
-pub(super) const K_SLMR_DIV: usize = 40;
-pub(super) const K_SLMR_POL: usize = 41;
-pub(super) const K_SLMR_HIST: usize = 42;
-pub(super) const K_SLMR_PV: usize = 43;
-pub(super) const K_SLMR_IMP: usize = 44;
-pub(super) const K_SLMR_DIS: usize = 45;
-pub(super) const K_SLMR_DSOFT: usize = 46;
-pub(super) const K_SLMR_CAP: usize = 47;
+pub(super) const K_ASP_W: usize = 27;
+pub(super) const K_ROOT_PVS: usize = 28;
+pub(super) const K_ROOT_POL: usize = 29;
+pub(super) const K_ROOT_LMR: usize = 30;
+pub(super) const K_ROOT_TT: usize = 31;
+pub(super) const K_SE_D: usize = 32;
+pub(super) const K_SE_M: usize = 33;
+pub(super) const K_SLMR: usize = 34;
+pub(super) const K_SLMR_BASE: usize = 35;
+pub(super) const K_SLMR_DIV: usize = 36;
+pub(super) const K_SLMR_POL: usize = 37;
+pub(super) const K_SLMR_HIST: usize = 38;
+pub(super) const K_SLMR_PV: usize = 39;
+pub(super) const K_SLMR_IMP: usize = 40;
+pub(super) const K_SLMR_DIS: usize = 41;
+pub(super) const K_SLMR_DSOFT: usize = 42;
+pub(super) const K_SLMR_CAP: usize = 43;
 
 pub const KNOB_DEFAULT: Knobs = Knobs {
     v: [
         RFP_MARGINS[0], RFP_MARGINS[1], RFP_MARGINS[2], RFP_MARGINS[3], DIS_RFP_NUM, 4, PC_D as i32,
         PC_R as i32, PC_T, PC_K, MB_LMR_MIN_IDX as i32, MB_LMR_HALFLIFE, MB_FUT_MIN_IDX as i32,
-        MB_FUT_DIV, DIS_FUT_NUM, 300, 100, 0, 0, 0, 0, 0, 0, 2, 55, 75, 0, 0, 0, 0, 0, 40, 1, 1,
+        MB_FUT_DIV, DIS_FUT_NUM, 300, 100, 0, 0, 0, 0, 0, 0, 2, 55, 75, 0, 40, 1, 1,
         1, 1, 7, 2, 1, 20, 220, 20, 32, 64, 32, 16, 12, 0,
     ],
 };
@@ -87,7 +83,7 @@ const KNOB_RANGE: [(i32, i32); NKNOB] = [
     (0, 5000), (0, 5000), (0, 5000), (0, 5000), (0, 512), (1, 64), (2, 64), (1, 63), (0, 5000),
     (0, 512), (0, 256), (1, 10000), (0, 256), (1, 10000), (0, 512), (0, 16384), (0, 1000),
     (0, 256), (0, 256), (0, 256), (0, 8), (0, 5000), (0, 5000), (1, 256), (0, 500), (0, 300),
-    (0, 1000), (0, 128), (0, 10000), (0, 1), (0, 128), (0, 1000), (0, 1), (0, 1), (0, 1), (0, 1),
+    (0, 1000), (0, 1000), (0, 1), (0, 1), (0, 1), (0, 1),
     (0, 32), (1, 100), (0, 2), (-128, 256), (50, 1000), (0, 256), (0, 256), (0, 256), (0, 256),
     (0, 256), (0, 500), (0, 100),
 ];
@@ -116,6 +112,101 @@ pub fn bundled_knobs() -> [Knobs; KNOB_BUCKETS] {
 
 pub fn parse_knobs(spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
     parse_knobs_on(&[KNOB_DEFAULT; KNOB_BUCKETS], spec)
+}
+
+pub fn parse_knobs_on_bundled(spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {
+    parse_knobs_on(&bundled_knobs(), spec)
+}
+
+/// Depth bands for the optional depth-scheduled knob layer (band = remaining depth, 0..=20).
+pub const KNOB_DEPTH_BANDS: usize = 21;
+
+static DEPTH_SCHEDULE: std::sync::OnceLock<[[Knobs; KNOB_BUCKETS]; KNOB_DEPTH_BANDS]> =
+    std::sync::OnceLock::new();
+
+/// Build per-depth blended tables: band <= d0 uses `lo`, band >= d1 uses `hi`, linear between.
+pub fn build_depth_schedule(
+    lo: [Knobs; KNOB_BUCKETS],
+    hi: [Knobs; KNOB_BUCKETS],
+    d0: u32,
+    d1: u32,
+) -> [[Knobs; KNOB_BUCKETS]; KNOB_DEPTH_BANDS] {
+    let (d0, d1) = if d1 <= d0 { (d0, d0 + 1) } else { (d0, d1) };
+    std::array::from_fn(|band| {
+        let b = band as u32;
+        let (num, den): (i32, i32) = if b <= d0 {
+            (0, 1)
+        } else if b >= d1 {
+            (1, 1)
+        } else {
+            ((b - d0) as i32, (d1 - d0) as i32)
+        };
+        let mut out = [Knobs { v: [0; NKNOB] }; KNOB_BUCKETS];
+        for bi in 0..KNOB_BUCKETS {
+            for ki in 0..NKNOB {
+                let l = lo[bi].v[ki];
+                let h = hi[bi].v[ki];
+                out[bi].v[ki] = if den == 1 {
+                    if num == 0 { l } else { h }
+                } else {
+                    l + (h - l) * num / den
+                };
+            }
+        }
+        out
+    })
+}
+
+/// Set the process-wide depth schedule once (CLI experiment flags); searchers pick it up at construction.
+pub fn set_depth_schedule_global(
+    lo: [Knobs; KNOB_BUCKETS],
+    hi: [Knobs; KNOB_BUCKETS],
+    d0: u32,
+    d1: u32,
+) -> Result<(), String> {
+    DEPTH_SCHEDULE
+        .set(build_depth_schedule(lo, hi, d0, d1))
+        .map_err(|_| "--tune-depth: the depth schedule is already set".to_string())
+}
+
+pub fn depth_schedule() -> Option<&'static [[Knobs; KNOB_BUCKETS]; KNOB_DEPTH_BANDS]> {
+    DEPTH_SCHEDULE.get()
+}
+
+/// Mild "almost lossless" anchor table (D3195/D3196): same search shape/ordering and
+/// node-saving backbone as the champion, with the risky/aggressive prunes noticeably
+/// softer: SmallNet child-prune disabled by the anchor searcher (`set_fut_sn_override(false)`),
+/// policy clamp off, ~1.5x RFP margins, 2x ProbCut threshold + deeper start, LMR ~10% lower
+/// base/policy, imp*0.75 and capped at 50% of depth, LMP/FP thresholds raised, futility
+/// reductions 0.8x (present for all moves), root LMR/policy off. Fast enough for full labels.
+pub fn relaxed_knob_table() -> [Knobs; KNOB_BUCKETS] {
+    let mut t = bundled_knobs();
+    for kb in t.iter_mut() {
+        let v = &mut kb.v;
+        for i in 0..4 {
+            v[K_RFP + i] = (v[K_RFP + i] * 3 / 2).min(5000);
+        }
+        v[K_RFP_DIS] = (v[K_RFP_DIS] * 5 / 4).min(512);
+        v[K_IMP_RFP] = 0;
+        v[K_PC_D] = v[K_PC_D].max(7);
+        v[K_PC_T] = v[K_PC_T].saturating_mul(2).min(5000);
+        v[K_PC_K] = (v[K_PC_K] * 3 / 2).min(512);
+        v[K_LMP + 1] = (v[K_LMP + 1] * 4 / 3).clamp(1, 256);
+        v[K_LMP + 2] = (v[K_LMP + 2] * 3 / 2).clamp(1, 256);
+        v[K_FP_D] = v[K_FP_D].saturating_sub(1).max(0);
+        v[K_FP_MUL] = (v[K_FP_MUL] * 3 / 4).max(1);
+        v[K_FP_MIN] = v[K_FP_MIN].max(4);
+        v[K_FUT_DIV] = (v[K_FUT_DIV] * 5 / 4).max(1);
+        v[K_FUT_DIS] = (v[K_FUT_DIS] * 5 / 4).min(512);
+        v[K_SLMR_BASE] = (v[K_SLMR_BASE] * 9 / 10).max(1);
+        v[K_SLMR_POL] = (v[K_SLMR_POL] * 9 / 10).max(0);
+        v[K_SLMR_IMP] = (v[K_SLMR_IMP] * 3 / 4).max(0);
+        v[K_SLMR_CAP] = 50;
+        v[K_ROOT_LMR] = 0;
+        v[K_ROOT_POL] = 0;
+        v[K_ROOT_TT] = 1;
+    }
+    t
 }
 
 fn parse_knobs_on(base: &[Knobs; KNOB_BUCKETS], spec: &str) -> Result<[Knobs; KNOB_BUCKETS], String> {

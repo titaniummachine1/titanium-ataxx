@@ -18,13 +18,13 @@ mod types;
 
 pub use eval::evaluate;
 pub use knobs::{
-    bundled_knobs, fut_sn_on, knob_list, knob_table, parse_knobs, set_fut_sn, set_knobs, Knobs,
-    KNOB_BUCKETS, KNOB_DEFAULT, KNOB_NAMES, NKNOB,
+    build_depth_schedule, bundled_knobs, depth_schedule, fut_sn_on, knob_list, knob_table,
+    parse_knobs, parse_knobs_on_bundled, relaxed_knob_table, set_depth_schedule_global, set_fut_sn,
+    set_knobs, Knobs, KNOB_BUCKETS, KNOB_DEFAULT, KNOB_DEPTH_BANDS, KNOB_NAMES, NKNOB,
 };
-pub use lmr::set_zero_policy_gap;
-pub use root::{best_move, set_zero_pol_root_scout};
+pub use root::{best_move, set_root_lmr_half, set_root_trace};
 pub use tt::{pack_eval_dis, set_ecache_bits, unpack_eval_dis, Tt};
-pub use types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
+pub use types::{IterSnap, RootDepthTrace, SearchLimits, SearchResult, StopReason, WorkStats};
 
 use bz::{placement_snap, BzPly};
 use order::History;
@@ -85,6 +85,7 @@ pub struct Searcher<'a> {
     node_limit: Option<u64>,
     heuristic_used: bool,
     fut_sn: bool,
+    fut_sn_override: Option<bool>,
     time_src: fn() -> f64,
     ext_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     best_sink: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
@@ -94,7 +95,6 @@ pub struct Searcher<'a> {
     ec_imp: u32,
     killers: Box<[(u32, u32); MAX_PLY]>,
     history: Box<History>,
-    cont_hist: Box<[[i16; 49]; 49]>,
     stat_hist: Box<[[[i16; 49]; 49]; 2]>,
     tuple: Option<&'a TupleTable>,
     nnue: Option<&'a Nnue>,
@@ -103,6 +103,7 @@ pub struct Searcher<'a> {
     pol_w: f32,
     pol_min: u32,
     knobs: [Knobs; KNOB_BUCKETS],
+    knob_depth: Option<Box<[[Knobs; KNOB_BUCKETS]; KNOB_DEPTH_BANDS]>>,
     pol_explicit: bool,
     tup_native: bool,
     stack: MoveStack,
@@ -155,6 +156,7 @@ impl<'a> Searcher<'a> {
             node_limit: None,
             heuristic_used: false,
             fut_sn: true,
+            fut_sn_override: None,
             time_src: native_now_ms,
             ext_stop: None,
             best_sink: None,
@@ -164,7 +166,6 @@ impl<'a> Searcher<'a> {
             ec_imp: 1,
             killers: Box::new([(0, 0); MAX_PLY]),
             history: Box::new([[[0; 49]; 49]; 2]),
-            cont_hist: vec![[0i16; 49]; 49].into_boxed_slice().try_into().unwrap(),
             stat_hist: vec![[[0i16; 49]; 49]; 2].into_boxed_slice().try_into().unwrap(),
             tuple: None,
             nnue: None,
@@ -174,6 +175,7 @@ impl<'a> Searcher<'a> {
             pol_min: crate::policy::env_f32("TI_POLMIN", 1.0) as u32,
             pol_explicit: false,
             knobs: knob_table(),
+            knob_depth: depth_schedule().map(|t| Box::new(*t)),
             tup_native: false,
             stack: MoveStack::new(),
             bz_snaps: Vec::with_capacity(MAX_PLY + 64),
@@ -187,6 +189,30 @@ impl<'a> Searcher<'a> {
 
     pub fn with_main_network() -> Searcher<'static> {
         Searcher::with_tt_bits(20)
+    }
+
+    pub fn set_knob_table(&mut self, table: [Knobs; KNOB_BUCKETS]) {
+        self.knobs = table;
+        self.knob_depth = None;
+    }
+
+    pub fn set_knob_depth_schedule(
+        &mut self,
+        table: [[Knobs; KNOB_BUCKETS]; KNOB_DEPTH_BANDS],
+    ) {
+        self.knob_depth = Some(Box::new(table));
+    }
+
+    #[inline(always)]
+    pub(super) fn knob_at(&self, kbi: usize, depth: u32) -> &Knobs {
+        match &self.knob_depth {
+            Some(tab) => &tab[(depth.min(20)) as usize][kbi],
+            None => &self.knobs[kbi],
+        }
+    }
+
+    pub fn set_fut_sn_override(&mut self, v: Option<bool>) {
+        self.fut_sn_override = v;
     }
 
     pub fn set_policy(&mut self, p: Option<&'a crate::policy::Policy>, w: f32, min_depth: u32) {
@@ -320,7 +346,6 @@ impl<'a> Searcher<'a> {
         self.clear_ecache();
         *self.killers = [(0, 0); MAX_PLY];
         *self.history = [[[0; 49]; 49]; 2];
-        *self.cont_hist = [[0i16; 49]; 49];
         *self.stat_hist = [[[0i16; 49]; 49]; 2];
     }
 

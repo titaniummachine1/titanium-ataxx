@@ -34,17 +34,47 @@ fn main() -> ExitCode {
     if let Some(n) = flag_int(&args, "--ecache-bits") {
         titanium::search::set_ecache_bits(n as usize);
     }
-    // --zero-pol-gap N: zero-policy clamp logit-gap threshold in 1/64-logit units (D3161/D3177 experiment)
-    if let Some(g) = flag_int(&args, "--zero-pol-gap") {
-        titanium::search::set_zero_policy_gap(g as i32);
+    // --root-lmr-half H: root LMR halflife override (D3170)
+    if let Some(h) = flag_int(&args, "--root-lmr-half") {
+        titanium::search::set_root_lmr_half(h as i32);
     }
-    // --zero-pol-root-scout D: root zero-policy clamped scout depth 0/1/2 (D3177)
-    if let Some(d) = flag_int(&args, "--zero-pol-root-scout") {
-        titanium::search::set_zero_pol_root_scout(d as i32);
+    // --root-trace 0|1: capture per-depth root telemetry in SearchResult (D3188)
+    if let Some(v) = flag_int(&args, "--root-trace") {
+        titanium::search::set_root_trace(v != 0);
     }
     // --tune a=1,b@3=2: search knobs per NNUE empties bucket (D1326; `tune-list` prints every knob and its default)
     if let Some(t) = flag_str(&args, "--tune") {
         if let Err(e) = titanium::search::set_knobs(&t) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // --tune-depth-lo/hi SPEC --tune-depth-d0 N --tune-depth-d1 M: depth-scheduled knobs
+    // (remaining-depth bands d0..d1 linearly blend lo->hi tables; default off = bit-identical)
+    if flag_str(&args, "--tune-depth-lo").is_some() || flag_str(&args, "--tune-depth-hi").is_some() {
+        let d0 = flag_int(&args, "--tune-depth-d0").unwrap_or(4).max(0) as u32;
+        let d1 = flag_int(&args, "--tune-depth-d1").unwrap_or(12).max(0) as u32;
+        let lo = match flag_str(&args, "--tune-depth-lo") {
+            Some(s) => match titanium::search::parse_knobs_on_bundled(&s) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => titanium::search::bundled_knobs(),
+        };
+        let hi = match flag_str(&args, "--tune-depth-hi") {
+            Some(s) => match titanium::search::parse_knobs_on_bundled(&s) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => titanium::search::bundled_knobs(),
+        };
+        if let Err(e) = titanium::search::set_depth_schedule_global(lo, hi, d0, d1) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
@@ -66,6 +96,11 @@ fn main() -> ExitCode {
             args.iter().any(|x| x == "--tuple-native"),
             network_flag(&args),
         ),
+        "pareto-eval" => pareto_eval_cmd(&args),
+        "pareto-refgen" => pareto_refgen_cmd(&args),
+        "pareto-unbiased" => pareto_unbiased_cmd(&args),
+        "pareto-relabel" => pareto_relabel_cmd(&args),
+        "pareto-compare" => pareto_compare_cmd(&args),
         "bestmove" => bestmove_cmd(
             positional_str(&args).or_else(|| Some(Board::start().to_string())),
             Some(flag_int_alias(&args, "--time-limit-ms", "--time").unwrap_or(1000) as u64),
@@ -384,6 +419,1390 @@ fn load_tuple_preset(spec: &Option<String>) -> Result<Option<titanium::TupleTabl
             Err(e) => Err(format!("tuple file bad ({s}): {e}")),
         },
     }
+}
+
+// ---------------- D3177 fixed-node/fixed-depth Pareto evaluator ----------------
+#[derive(Clone)]
+struct RefFrame {
+    board: Board,
+    moves: Vec<(u32, i32)>,
+    best_q: i32,
+    bucket: usize,
+    depth: u8,
+}
+
+fn make_ref_frame(c0: u64, c1: u64, ct: u8, qlist: Vec<(u32, i32)>, depth: u8) -> Option<RefFrame> {
+    let stones = (c0 | c1).count_ones();
+    if stones < 5 || stones >= 49 || ct > 1 {
+        return None;
+    }
+    if qlist.is_empty() {
+        return None;
+    }
+    let best_q = qlist.iter().map(|&(_, q)| q).max().unwrap();
+    if best_q <= -1200 || best_q.abs() >= 29000 {
+        return None;
+    }
+    if qlist.iter().filter(|&&(_, q)| q == best_q).count() > 3 {
+        return None;
+    }
+    let board = Board::from_occ(c0, c1, 0, ct);
+    let empties = board.empty().count_ones() as usize;
+    let bucket = ((empties * 32) / 50).min(31);
+    Some(RefFrame { board, moves: qlist, best_q, bucket, depth })
+}
+
+#[derive(Clone, Copy, Default)]
+struct EvalMetric {
+    regret: f64,
+    blunder: bool,
+    huber: f64,
+    value_err: f64,
+    nodes: u64,
+    depth: u32,
+}
+
+fn ref_move_key(m: Move) -> u32 {
+    if m.is_clone() {
+        (63u16 << 8) as u32 | m.to as u32
+    } else {
+        ((m.from as u32) << 8) | m.to as u32
+    }
+}
+
+fn pareto_parse_frame(body: &[u8]) -> Option<RefFrame> {
+    if body.len() < 36 {
+        return None;
+    }
+    let u64at = |o: usize| u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
+    let c0 = u64at(16);
+    let c1 = u64at(24);
+    let ct = body[33];
+    let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
+    let mut qlist: Vec<(u32, i32)> = Vec::new();
+    for i in 0..n {
+        let o = 36 + i * 4;
+        if o + 4 > body.len() {
+            break;
+        }
+        let mv = u16::from_le_bytes(body[o..o + 2].try_into().unwrap());
+        let q = i16::from_le_bytes(body[o + 2..o + 4].try_into().unwrap()) as i32;
+        if mv == 0xFFF {
+            continue;
+        }
+        let from = (mv >> 6) as u8;
+        let to = (mv & 63) as u8;
+        if to >= 49 {
+            continue;
+        }
+        let key = if from == 62 {
+            ((63u16 << 8) | to as u16) as u32
+        } else if from < 49 {
+            ((from as u32) << 8) | to as u32
+        } else {
+            continue;
+        };
+        qlist.push((key, q));
+    }
+    make_ref_frame(c0, c1, ct, qlist, 0)
+}
+
+fn pareto_parse_ptune_file(path: &str, depth_sel: u8, out: &mut Vec<RefFrame>) -> Result<usize, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if data.len() < 12 || &data[0..8] != b"PTUNEv3\0" {
+        return Err(format!("{path}: not PTUNEv3"));
+    }
+    let npos = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    let mut p = 12usize;
+    let mut loaded = 0usize;
+    for _ in 0..npos {
+        if p + 24 > data.len() {
+            break;
+        }
+        let c0 = u64::from_le_bytes(data[p..p + 8].try_into().unwrap());
+        let c1 = u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap());
+        let ct = data[p + 16];
+        p += 20; // c0,c1,turn,pad3
+        let ntr = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        let mut traces: Vec<(u8, bool, Vec<(u32, i32)>)> = Vec::with_capacity(ntr);
+        for _ in 0..ntr {
+            if p + 24 > data.len() {
+                break;
+            }
+            let depth = data[p];
+            let exact = data[p + 1] != 0;
+            let nm = u16::from_le_bytes(data[p + 2..p + 4].try_into().unwrap()) as usize;
+            let _nodes = u64::from_le_bytes(data[p + 4..p + 12].try_into().unwrap());
+            let _score = i32::from_le_bytes(data[p + 12..p + 16].try_into().unwrap());
+            // p+16..24 reserved header (total trace header 24 bytes)
+            p += 24;
+            let mut qlist = Vec::with_capacity(nm);
+            for _ in 0..nm {
+                if p + 4 > data.len() {
+                    break;
+                }
+                let mv = u16::from_le_bytes(data[p..p + 2].try_into().unwrap());
+                let q = i16::from_le_bytes(data[p + 2..p + 4].try_into().unwrap()) as i32;
+                p += 4;
+                if mv == 0xFFF {
+                    continue;
+                }
+                let from = (mv >> 6) as u8;
+                let to = (mv & 63) as u8;
+                if to >= 49 {
+                    continue;
+                }
+                let key = if from == 62 {
+                    ((63u16 << 8) | to as u16) as u32
+                } else if from < 49 {
+                    ((from as u32) << 8) | to as u32
+                } else {
+                    continue;
+                };
+                qlist.push((key, q));
+            }
+            traces.push((depth, exact, qlist));
+        }
+        let chosen = if depth_sel > 0 {
+            traces.iter().find(|(d, _, _)| *d == depth_sel)
+        } else {
+            // deepest clean trace at depth >= 10; discard shallow/fail-low fallback junk
+            let mut best: Option<&(u8, bool, Vec<(u32, i32)>)> = None;
+            for tr in &traces {
+                if tr.0 >= 10
+                    && make_ref_frame(c0, c1, ct, tr.2.clone(), tr.0).is_some()
+                    && best.map(|b| tr.0 > b.0).unwrap_or(true)
+                {
+                    best = Some(tr);
+                }
+            }
+            best
+        };
+        if let Some(&(depth, _exact, ref qlist)) = chosen {
+            if let Some(fr) = make_ref_frame(c0, c1, ct, qlist.clone(), depth) {
+                out.push(fr);
+                loaded += 1;
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+fn pareto_parse_frames_from(path: &str, out: &mut Vec<RefFrame>, counts: Option<&mut [usize; 32]>, quota: usize) -> Result<usize, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
+    let mut body = Vec::new();
+    let mut scanned = 0usize;
+    let mut counts = counts;
+    loop {
+        if let Some(c) = counts.as_ref() {
+            if c.iter().all(|&x| x >= quota) {
+                break;
+            }
+        }
+        let mut lb = [0u8; 4];
+        if rd.read_exact(&mut lb).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(lb) as usize;
+        if len < 36 || len > 8192 {
+            break;
+        }
+        body.resize(len, 0);
+        if rd.read_exact(&mut body).is_err() {
+            break;
+        }
+        scanned += 1;
+        let Some(fr) = pareto_parse_frame(&body) else { continue };
+        if let Some(c) = counts.as_mut() {
+            if c[fr.bucket] >= quota {
+                continue;
+            }
+            c[fr.bucket] += 1;
+        }
+        out.push(fr);
+    }
+    Ok(scanned)
+}
+
+fn pareto_load_refs(path: &str, max_pos: usize, depth_sel: u8) -> Result<Vec<RefFrame>, String> {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        let mut files: Vec<_> = std::fs::read_dir(p)
+            .map_err(|e| format!("{path}: {e}"))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|x| x.extension().and_then(|s| s.to_str()) == Some("bin"))
+            .collect();
+        files.sort();
+        let mut out = Vec::new();
+        for f in files {
+            let fp = f.to_string_lossy().to_string();
+            let head = std::fs::read(&fp).map_err(|e| format!("{fp}: {e}"))?;
+            if head.len() >= 8 && &head[0..8] == b"PTUNEv3\0" {
+                pareto_parse_ptune_file(&fp, depth_sel, &mut out)?;
+            } else {
+                pareto_parse_frames_from(&fp, &mut out, None, usize::MAX)?;
+            }
+        }
+        let mut hist = [0usize; 64];
+        for fr in &out {
+            hist[fr.depth.min(63) as usize] += 1;
+        }
+        let hd: Vec<String> = hist
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| c > 0)
+            .map(|(d, c)| format!("d{d}:{c}"))
+            .collect();
+        eprintln!(
+            "pareto-eval: loaded {} cached ref positions from dir {path} depth_sel={depth_sel} depths=[{}]",
+            out.len(),
+            hd.join(",")
+        );
+        Ok(out)
+    } else {
+        let per_bucket = (max_pos / 32).max(1);
+        let mut counts = [0usize; 32];
+        let mut out = Vec::new();
+        let scanned = pareto_parse_frames_from(path, &mut out, Some(&mut counts), per_bucket)?;
+        eprintln!(
+            "pareto-eval: loaded {} ref positions from {path} (scanned {scanned}, per-bucket quota {per_bucket})",
+            out.len()
+        );
+        Ok(out)
+    }
+}
+
+fn ref_pack_move(m: Move) -> u16 {
+    if m.is_clone() {
+        ((62u16) << 6) | m.to as u16
+    } else {
+        (((m.from as u16) & 63) << 6) | m.to as u16
+    }
+}
+
+fn ref_frame_bytes(c0: u64, c1: u64, turn: u8, moves: &[(Move, i32)]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(40 + moves.len() * 4);
+    body.extend_from_slice(&c0.to_le_bytes());
+    body.extend_from_slice(&c1.to_le_bytes());
+    body.extend_from_slice(&c0.to_le_bytes());
+    body.extend_from_slice(&c1.to_le_bytes());
+    body.push(turn);
+    body.push(turn);
+    let nm = moves.iter().filter(|(m, _)| !m.is_pass()).take(u16::MAX as usize).count();
+    body.extend_from_slice(&(nm as u16).to_le_bytes());
+    for &(m, q) in moves.iter().filter(|(m, _)| !m.is_pass()).take(nm) {
+        body.extend_from_slice(&ref_pack_move(m).to_le_bytes());
+        body.extend_from_slice(&(q.clamp(-30000, 30000) as i16).to_le_bytes());
+    }
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn pareto_refgen_cmd(args: &[String]) -> ExitCode {
+    use std::io::Read;
+    titanium::search::set_root_trace(true);
+    let shards_dir = match flag_str(args, "--shards-dir") {
+        Some(s) => s,
+        None => {
+            eprintln!("pareto-refgen: --shards-dir <rootq_full> required");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out_dir = match flag_str(args, "--out-dir") {
+        Some(s) => s,
+        None => {
+            eprintln!("pareto-refgen: --out-dir <dir> required");
+            return ExitCode::FAILURE;
+        }
+    };
+    let shard_count = flag_int(args, "--shard-count").unwrap_or(128).max(1) as usize;
+    let max_pos = flag_int(args, "--ref-positions").unwrap_or(4000).max(1) as usize;
+    let depth = flag_int(args, "--depth").unwrap_or(14).clamp(2, 30) as u8;
+    let frames_per_shard = flag_int(args, "--frames-per-shard").unwrap_or(3000).max(1) as usize;
+    let seed = flag_int(args, "--seed").unwrap_or(0x1234_5678_9ABC_DEF).max(1) as u64;
+    let best_only = args.iter().any(|x| x == "--best-only");
+    let full_window = args.iter().any(|x| x == "--full-window");
+    let win_floor = flag_int(args, "--window-floor").unwrap_or(800) as i32;
+    let win_ceil = flag_int(args, "--window-ceil").unwrap_or(400) as i32;
+    let threads = flag_int(args, "--threads").unwrap_or(8).clamp(1, 64) as usize;
+    let nnue_spec = resolve_nnue_spec(&network_flag(args));
+    let nn = match load_nnue_spec(&nnue_spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pareto-refgen: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let per_bucket = (max_pos + 28) / 29;
+    eprintln!(
+        "pareto-refgen: net={}, shards={shard_count}, target={} (per_bucket={per_bucket}x15), depth={depth}, frames/shard={frames_per_shard}, threads={threads}",
+        network_description(&nnue_spec),
+        per_bucket * 15
+    );
+    // Deterministic reservoir sampling per bucket across all shards.
+    let mut rng: u64 = seed;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut counts = [0usize; 32];
+    let mut slots: Vec<Vec<(u64, u64, u8)>> = vec![Vec::new(); 32];
+    let mut seen: std::collections::HashSet<(u64, u64, u8)> = std::collections::HashSet::new();
+    let mut scanned = 0usize;
+    for sidx in 0..shard_count {
+        let path = format!("{shards_dir}/s{sidx:04}.bin");
+        let Ok(f) = std::fs::File::open(&path) else { continue };
+        let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
+        let mut body = Vec::new();
+        for _ in 0..frames_per_shard {
+            let mut lb = [0u8; 4];
+            if rd.read_exact(&mut lb).is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes(lb) as usize;
+            if len < 36 || len > 8192 {
+                break;
+            }
+            body.resize(len, 0);
+            if rd.read_exact(&mut body).is_err() {
+                break;
+            }
+            scanned += 1;
+            let u64at = |o: usize| u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
+            let c0 = u64at(16);
+            let c1 = u64at(24);
+            let ct = body[33];
+            let stones = (c0 | c1).count_ones();
+            if stones < 5 || stones >= 49 || ct > 1 || !seen.insert((c0, c1, ct)) {
+                continue;
+            }
+            let empties = 49 - stones as usize;
+            let b = ((empties * 32) / 50).min(28);
+            counts[b] += 1;
+            if slots[b].len() < per_bucket {
+                slots[b].push((c0, c1, ct));
+            } else {
+                let j = (next() % counts[b] as u64) as usize;
+                if j < per_bucket {
+                    slots[b][j] = (c0, c1, ct);
+                }
+            }
+        }
+    }
+    let mut positions: Vec<(u64, u64, u8)> = Vec::new();
+    for b in 0..29 {
+        positions.extend_from_slice(&slots[b]);
+    }
+    eprintln!(
+        "pareto-refgen: scanned {scanned} frames, sampled {} positions (bucket counts 0..28: {:?})",
+        positions.len(),
+        (0..29).map(|b| slots[b].len()).collect::<Vec<_>>()
+    );
+    if positions.is_empty() {
+        eprintln!("pareto-refgen: no positions sampled");
+        return ExitCode::FAILURE;
+    }
+    let _ = std::fs::create_dir_all(&out_dir);
+    let chunk_size = 8usize;
+    let nchunks = (positions.len() + chunk_size - 1) / chunk_size;
+    let meta = format!(
+        "magic=PAREREF4\ntrace=per_depth\nnet={:?}\ndepth={depth}\nshard_count={shard_count}\nseed={seed}\nframes_per_shard={frames_per_shard}\nper_bucket={per_bucket}\npositions={}\nchunk_size={chunk_size}\nchunks={nchunks}\n",
+        nnue_spec,
+        positions.len()
+    );
+    let mp = format!("{out_dir}/meta.txt");
+    if let Ok(old) = std::fs::read_to_string(&mp) {
+        if old != meta {
+            eprintln!("pareto-refgen: {out_dir} meta differs; use a fresh --out-dir");
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(e) = std::fs::write(&mp, meta.as_bytes()) {
+        eprintln!("pareto-refgen: write {mp}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let positions = std::sync::Arc::new(positions);
+    let mut todo = Vec::new();
+    for id in 0..nchunks {
+        let p = format!("{out_dir}/chunk_{id:05}.bin");
+        let ok = std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false);
+        if !ok {
+            todo.push(id);
+        }
+    }
+    eprintln!(
+        "pareto-refgen: {nchunks} chunks ({} cached, {} to compute), acc {out_dir}",
+        nchunks - todo.len(),
+        todo.len()
+    );
+    let todo = std::sync::Arc::new(todo);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let nt = threads.min(todo.len().max(1));
+    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..nt {
+            let positions = std::sync::Arc::clone(&positions);
+            let todo = std::sync::Arc::clone(&todo);
+            let next = &next;
+            let out_dir = &out_dir;
+            let nn_ref = nn.as_ref();
+            hs.push(s.spawn(move || -> Result<(), String> {
+                let mut se = Searcher::new_unconfigured();
+                se.set_nnue(nn_ref);
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= todo.len() {
+                        break;
+                    }
+                    if std::path::Path::new("C:/gitProjects/STOP_ALL").exists() {
+                        return Err("stopped by C:/gitProjects/STOP_ALL".into());
+                    }
+                    let id = todo[idx];
+                    let lo = id * chunk_size;
+                    let hi = (lo + chunk_size).min(positions.len());
+                    let mut bytes = Vec::new();
+                    bytes.extend_from_slice(b"PTUNEv3\0");
+                    bytes.extend_from_slice(&((hi - lo) as u32).to_le_bytes());
+                    for &(c0, c1, ct) in &positions[lo..hi] {
+                        let b = Board::from_occ(c0, c1, 0, ct);
+                        se.reset_for_new_game();
+                        let r = se.search_bz(
+                            &b,
+                            &SearchLimits {
+                                time: None,
+                                max_nodes: None,
+                                max_depth: depth,
+                            },
+                        );
+                        let traces = r.root_trace;
+                        if traces.is_empty() {
+                            return Err(format!("refgen: chunk {id} has no root trace"));
+                        }
+                        bytes.extend_from_slice(&c0.to_le_bytes());
+                        bytes.extend_from_slice(&c1.to_le_bytes());
+                        bytes.push(ct);
+                        bytes.extend_from_slice(&[0u8; 3]);
+                        bytes.extend_from_slice(&(traces.len() as u32).to_le_bytes());
+                        for tr in &traces {
+                            bytes.push(tr.depth);
+                            bytes.push(if tr.exact { 1 } else { 0 });
+                            let ms: Vec<(Move, i32)> = tr
+                                .moves
+                                .iter()
+                                .copied()
+                                .filter(|(m, _)| !m.is_pass())
+                                .take(u16::MAX as usize)
+                                .collect();
+                            bytes.extend_from_slice(&(ms.len() as u16).to_le_bytes());
+                            bytes.extend_from_slice(&tr.nodes.to_le_bytes());
+                            bytes.extend_from_slice(&tr.score.to_le_bytes());
+                            let bk = tr.best.map(ref_move_key).unwrap_or(0);
+                            bytes.extend_from_slice(&bk.to_le_bytes());
+                            bytes.extend_from_slice(&0u32.to_le_bytes());
+                            for (m, q) in ms {
+                                bytes.extend_from_slice(&ref_pack_move(m).to_le_bytes());
+                                bytes.extend_from_slice(&(q.clamp(-30000, 30000) as i16).to_le_bytes());
+                            }
+                        }
+                    }
+                    let p = format!("{out_dir}/chunk_{id:05}.bin");
+                    let tmp = format!("{p}.tmp");
+                    std::fs::write(&tmp, &bytes).map_err(|e| format!("{tmp}: {e}"))?;
+                    std::fs::rename(&tmp, &p).map_err(|e| format!("{p}: {e}"))?;
+                    eprintln!("pareto-refgen: chunk {}/{} saved ({} positions)", id + 1, nchunks, hi - lo);
+                }
+                Ok(())
+            }));
+        }
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("refgen worker panicked".into())))
+            .collect()
+    });
+    for r in results {
+        if let Err(e) = r {
+            eprintln!("pareto-refgen: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    eprintln!("pareto-refgen: DONE {nchunks} chunks -> {out_dir}");
+    ExitCode::SUCCESS
+}
+
+// ---------------- D3194 de-biased anchor diagnostic ----------------
+fn pareto_unbiased_cmd(args: &[String]) -> ExitCode {
+    let Some(shard) = flag_str(args, "--ref-shard") else {
+        eprintln!("pareto-unbiased: --ref-shard <dir> required");
+        return ExitCode::FAILURE;
+    };
+    let max_pos = flag_int(args, "--ref-positions").unwrap_or(300) as usize;
+    let ref_depth_sel = flag_int(args, "--ref-depth").unwrap_or(0).clamp(0, 63) as u8;
+    let ref_limit = flag_int(args, "--ref-limit").unwrap_or(300).max(0) as usize;
+    let find_nodes = flag_int(args, "--find-nodes").unwrap_or(30000).max(1) as u64;
+    let find_depth = flag_int(args, "--find-depth").unwrap_or(0).clamp(0, 63) as u8;
+    let anchor_depth = flag_int(args, "--anchor-depth").unwrap_or(12).clamp(2, 20) as u8;
+    let max_disagree = flag_int(args, "--max-disagree").unwrap_or(120).max(1) as usize;
+    let threads = flag_int(args, "--threads").unwrap_or(8).clamp(1, 64) as usize;
+    let dump_path = flag_str(args, "--dump");
+    // Unbiased anchor is always policy-clamp-free.
+    
+    let nnue_spec = resolve_nnue_spec(&network_flag(args));
+    let nn = match load_nnue_spec(&nnue_spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pareto-unbiased: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let refs = match pareto_load_refs(&shard, max_pos, ref_depth_sel) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("pareto-unbiased: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if refs.is_empty() {
+        eprintln!("pareto-unbiased: no clean reference frames loaded");
+        return ExitCode::FAILURE;
+    }
+    let refs: Vec<RefFrame> = if ref_limit > 0 && ref_limit < refs.len() {
+        let step = refs.len() as f64 / ref_limit as f64;
+        (0..ref_limit)
+            .map(|i| refs[((i as f64 + 0.5) * step) as usize % refs.len()].clone())
+            .collect()
+    } else {
+        refs
+    };
+    eprintln!(
+        "pareto-unbiased: refs={} find={} anchor_depth={} threads={threads} network={}",
+        refs.len(),
+        if find_depth > 0 {
+            format!("depth:{find_depth}")
+        } else {
+            format!("nodes:{find_nodes}")
+        },
+        anchor_depth,
+        network_description(&nnue_spec)
+    );
+    let base_knobs = titanium::search::bundled_knobs();
+    let cand_knobs = titanium::search::knob_table();
+    let relaxed = titanium::search::relaxed_knob_table();
+    let refs = std::sync::Arc::new(refs);
+
+    #[derive(Clone)]
+    struct Dis {
+        idx: usize,
+        base: Move,
+        cand: Move,
+        base_nodes: u64,
+        cand_nodes: u64,
+    }
+    // Phase 1: base (bundled champion) vs candidate (--tune) chosen moves.
+    let per_thread = (refs.len() + threads - 1) / threads;
+    let disagree: Vec<Dis> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for ti in 0..threads {
+            let lo = ti * per_thread;
+            if lo >= refs.len() {
+                break;
+            }
+            let hi = (lo + per_thread).min(refs.len());
+            let refs = std::sync::Arc::clone(&refs);
+            let nn_ref = nn.as_ref();
+            hs.push(s.spawn(move || -> Vec<Dis> {
+                let find_limits = if find_depth > 0 {
+                    SearchLimits {
+                        time: None,
+                        max_nodes: None,
+                        max_depth: find_depth,
+                    }
+                } else {
+                    SearchLimits {
+                        time: None,
+                        max_nodes: Some(find_nodes),
+                        max_depth: 255,
+                    }
+                };
+                let mut out = Vec::new();
+                let mut sb = Searcher::new_unconfigured();
+                sb.set_nnue(nn_ref);
+                sb.set_knob_table(base_knobs);
+                let mut sc = Searcher::new_unconfigured();
+                sc.set_nnue(nn_ref);
+                sc.set_knob_table(cand_knobs);
+                for (off, fr) in refs[lo..hi].iter().enumerate() {
+                    sb.reset_for_new_game();
+                    let rb = sb.search_bz(&fr.board, &find_limits);
+                    sc.reset_for_new_game();
+                    let rc = sc.search_bz(&fr.board, &find_limits);
+                    if let (Some(mb), Some(mc)) = (rb.best, rc.best) {
+                        if ref_move_key(mb) != ref_move_key(mc) {
+                            out.push(Dis {
+                                idx: lo + off,
+                                base: mb,
+                                cand: mc,
+                                base_nodes: rb.nodes,
+                                cand_nodes: rc.nodes,
+                            });
+                        }
+                    }
+                }
+                out
+            }));
+        }
+        let mut all: Vec<Dis> = Vec::new();
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_by_key(|d| d.idx);
+        all
+    });
+    let total_dis = disagree.len();
+    let todo: Vec<Dis> = disagree.into_iter().take(max_disagree).collect();
+
+    #[derive(Clone)]
+    struct EvalRow {
+        idx: usize,
+        base: Move,
+        cand: Move,
+        base_q: i32,
+        cand_q: i32,
+        nodes: u64,
+    }
+    // Phase 2: score both moves with the pruning-relaxed anchor (depth anchor_depth-1 child search).
+    let todo_ref = &todo;
+    let eval_rows: Vec<EvalRow> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        let n = todo_ref.len();
+        let pt = (n + threads - 1) / threads;
+        for ti in 0..threads {
+            let lo = ti * pt;
+            if lo >= n {
+                break;
+            }
+            let hi = (lo + pt).min(n);
+            let refs = std::sync::Arc::clone(&refs);
+            let nn_ref = nn.as_ref();
+            hs.push(s.spawn(move || -> Vec<EvalRow> {
+                let mut sa = Searcher::new_unconfigured();
+                sa.set_nnue(nn_ref);
+                sa.set_knob_table(relaxed);
+                sa.set_fut_sn_override(Some(false));
+                let lim = SearchLimits {
+                    time: None,
+                    max_nodes: None,
+                    max_depth: anchor_depth - 1,
+                };
+                let mut out = Vec::new();
+                let mut score_move = |board: &Board, m: Move| -> (i32, u64) {
+                    let child = board.make(m);
+                    sa.reset_for_new_game();
+                    let r = sa.search_bz(&child, &lim);
+                    (-r.score, r.nodes)
+                };
+                for d in &todo_ref[lo..hi] {
+                    let fr = &refs[d.idx];
+                    let (qb, nb) = score_move(&fr.board, d.base);
+                    let (qc, nc) = score_move(&fr.board, d.cand);
+                    out.push(EvalRow {
+                        idx: d.idx,
+                        base: d.base,
+                        cand: d.cand,
+                        base_q: qb,
+                        cand_q: qc,
+                        nodes: nb + nc,
+                    });
+                }
+                out
+            }));
+        }
+        let mut all: Vec<EvalRow> = Vec::new();
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_by_key(|r| r.idx);
+        all
+    });
+
+    let mut ab = 0usize;
+    let mut ac = 0usize;
+    let mut at = 0usize;
+    let mut rb = 0usize;
+    let mut rc = 0usize;
+    let mut rt = 0usize;
+    let mut flip_b_to_c = 0usize;
+    let mut flip_c_to_b = 0usize;
+    let mut sum_margin: i64 = 0;
+    let mut sum_abs: i64 = 0;
+    let mut total_nodes: u64 = 0;
+    let mut dump_lines: Vec<String> = Vec::new();
+    for r in &eval_rows {
+        let fr = &refs[r.idx];
+        let kb = ref_move_key(r.base);
+        let kc = ref_move_key(r.cand);
+        let ref_qb = fr.moves.iter().find(|&&(k, _)| k == kb).map(|&(_, q)| q);
+        let ref_qc = fr.moves.iter().find(|&&(k, _)| k == kc).map(|&(_, q)| q);
+        let (rp, rqb_s, rqc_s) = match (ref_qb, ref_qc) {
+            (Some(qb), Some(qc)) => {
+                let p = if qb > qc {
+                    rb += 1;
+                    "base"
+                } else if qc > qb {
+                    rc += 1;
+                    "cand"
+                } else {
+                    rt += 1;
+                    "tie"
+                };
+                (p, qb.to_string(), qc.to_string())
+            }
+            _ => ("missing", "NA".to_string(), "NA".to_string()),
+        };
+        let ap = if r.base_q > r.cand_q {
+            ab += 1;
+            "base"
+        } else if r.cand_q > r.base_q {
+            ac += 1;
+            "cand"
+        } else {
+            at += 1;
+            "tie"
+        };
+        if rp == "base" && ap == "cand" {
+            flip_b_to_c += 1;
+        } else if rp == "cand" && ap == "base" {
+            flip_c_to_b += 1;
+        }
+        let margin = r.base_q - r.cand_q;
+        sum_margin += margin as i64;
+        sum_abs += margin.abs() as i64;
+        total_nodes += r.nodes;
+        if dump_path.is_some() {
+            dump_lines.push(format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                r.idx,
+                kb,
+                r.base_q,
+                kc,
+                r.cand_q,
+                ap,
+                rqb_s,
+                rqc_s,
+                r.nodes
+            ));
+        }
+    }
+    if let Some(p) = dump_path {
+        let mut text = String::from("pos\tbase_key\tbase_anchor_q\tcand_key\tcand_anchor_q\tanchor_pref\tref_base_q\tref_cand_q\tanchor_nodes\n");
+        for l in &dump_lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        if let Err(e) = std::fs::write(&p, text) {
+            eprintln!("pareto-unbiased: write {p}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let n = eval_rows.len().max(1);
+    println!(
+        "PARETO_UNBIASED refs={} find={} anchor_depth={} disagreements={} evaluated={} anchor_base_wins={} anchor_cand_wins={} anchor_ties={} ref_base={} ref_cand={} ref_ties={} flips_ref_base_to_cand={} flips_ref_cand_to_base={} mean_margin_base_minus_cand={:+.2} mean_abs_margin={:.2} anchor_nodes={}",
+        refs.len(),
+        if find_depth > 0 {
+            format!("depth:{find_depth}")
+        } else {
+            format!("nodes:{find_nodes}")
+        },
+        anchor_depth,
+        total_dis,
+        eval_rows.len(),
+        ab, ac, at, rb, rc, rt, flip_b_to_c, flip_c_to_b,
+        sum_margin as f64 / n as f64,
+        sum_abs as f64 / n as f64,
+        total_nodes,
+    );
+    ExitCode::SUCCESS
+}
+
+// ---------------- D3195 mild-anchor PTUNE3 relabeler ----------------
+fn pareto_relabel_cmd(args: &[String]) -> ExitCode {
+    titanium::search::set_root_trace(true);
+    
+    let Some(in_dir) = flag_str(args, "--in-dir") else {
+        eprintln!("pareto-relabel: --in-dir <ptune_dir> required");
+        return ExitCode::FAILURE;
+    };
+    let Some(out_dir) = flag_str(args, "--out-dir") else {
+        eprintln!("pareto-relabel: --out-dir <dir> required");
+        return ExitCode::FAILURE;
+    };
+    let depth = flag_int(args, "--depth").unwrap_or(12).clamp(1, 30) as u8;
+    let chunk_size = flag_int(args, "--chunk-size").unwrap_or(8).max(1) as usize;
+    let max_chunks = flag_int(args, "--max-chunks").unwrap_or(0).max(0) as usize;
+    let chunk_offset = flag_int(args, "--chunk-offset").unwrap_or(0).max(0) as usize;
+    let chunk_stride = flag_int(args, "--chunk-stride").unwrap_or(1).max(1) as usize;
+    let threads = flag_int(args, "--threads").unwrap_or(8).clamp(1, 64) as usize;
+    let nnue_spec = resolve_nnue_spec(&network_flag(args));
+    let nn = match load_nnue_spec(&nnue_spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pareto-relabel: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut files: Vec<std::path::PathBuf> = match fs::read_dir(&in_dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bin"))
+            .collect(),
+        Err(e) => {
+            eprintln!("pareto-relabel: read_dir {in_dir}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    files.sort();
+    let mut positions: Vec<(u64, u64, u8)> = Vec::new();
+    for f in &files {
+        let data = match fs::read(f) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("pareto-relabel: read {}: {e}", f.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        if data.len() < 12 || &data[0..8] != b"PTUNEv3\0" {
+            continue;
+        }
+        let npos = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let mut p = 12usize;
+        for _ in 0..npos {
+            if p + 20 > data.len() {
+                break;
+            }
+            let c0 = u64::from_le_bytes(data[p..p + 8].try_into().unwrap());
+            let c1 = u64::from_le_bytes(data[p + 8..p + 16].try_into().unwrap());
+            let ct = data[p + 16];
+            positions.push((c0, c1, ct));
+            p += 20;
+            if p + 4 > data.len() {
+                break;
+            }
+            let ntr = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+            p += 4;
+            for _ in 0..ntr {
+                if p + 24 > data.len() {
+                    break;
+                }
+                let nm = u16::from_le_bytes(data[p + 2..p + 4].try_into().unwrap()) as usize;
+                p += 24 + nm * 4;
+            }
+        }
+    }
+    if positions.is_empty() {
+        eprintln!("pareto-relabel: no PTUNEv3 positions found in {in_dir}");
+        return ExitCode::FAILURE;
+    }
+    let n_chunks_total = (positions.len() + chunk_size - 1) / chunk_size;
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        eprintln!("pareto-relabel: mkdir {out_dir}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let mut ids: Vec<usize> = (chunk_offset..n_chunks_total)
+        .step_by(chunk_stride)
+        .collect();
+    if max_chunks > 0 && ids.len() > max_chunks {
+        ids.truncate(max_chunks);
+    }
+    let n_chunks = ids.len();
+    let mut todo: Vec<usize> = Vec::new();
+    for id in ids {
+        let p = format!("{out_dir}/chunk_{id:05}.bin");
+        if !std::path::Path::new(&p).exists() {
+            todo.push(id);
+        }
+    }
+    eprintln!(
+        "pareto-relabel: positions={} total_chunks={} selected_chunks={} todo={} depth={} chunk_size={} offset={} stride={} threads={} network={}",
+        positions.len(),
+        n_chunks_total,
+        n_chunks,
+        todo.len(),
+        depth,
+        chunk_size,
+        chunk_offset,
+        chunk_stride,
+        threads,
+        network_description(&nnue_spec)
+    );
+    if todo.is_empty() {
+        eprintln!("pareto-relabel: all chunks already present");
+        return ExitCode::SUCCESS;
+    }
+    let positions = std::sync::Arc::new(positions);
+    let out_dir = std::sync::Arc::new(out_dir);
+    let todo = std::sync::Arc::new(todo);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let relaxed = titanium::search::relaxed_knob_table();
+    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..threads.min(todo.len()).max(1) {
+            let positions = std::sync::Arc::clone(&positions);
+            let out_dir = std::sync::Arc::clone(&out_dir);
+            let todo = std::sync::Arc::clone(&todo);
+            let next = &next;
+            let nn_ref = nn.as_ref();
+            hs.push(s.spawn(move || -> Result<(), String> {
+                let mut sa = Searcher::new_unconfigured();
+                sa.set_nnue(nn_ref);
+                sa.set_knob_table(relaxed);
+                sa.set_fut_sn_override(Some(false));
+                let limits = SearchLimits {
+                    time: None,
+                    max_nodes: None,
+                    max_depth: depth,
+                };
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= todo.len() {
+                        break;
+                    }
+                    if std::path::Path::new("C:/gitProjects/STOP_ALL").exists() {
+                        return Err("stopped by C:/gitProjects/STOP_ALL".into());
+                    }
+                    let id = todo[idx];
+                    let lo = id * chunk_size;
+                    let hi = (lo + chunk_size).min(positions.len());
+                    let mut bytes = Vec::new();
+                    bytes.extend_from_slice(b"PTUNEv3\0");
+                    bytes.extend_from_slice(&((hi - lo) as u32).to_le_bytes());
+                    for &(c0, c1, ct) in &positions[lo..hi] {
+                        let b = Board::from_occ(c0, c1, 0, ct);
+                        sa.reset_for_new_game();
+                        let r = sa.search_bz(&b, &limits);
+                        let traces = r.root_trace;
+                        if traces.is_empty() {
+                            return Err(format!("relabel: chunk {id} has no root trace"));
+                        }
+                        bytes.extend_from_slice(&c0.to_le_bytes());
+                        bytes.extend_from_slice(&c1.to_le_bytes());
+                        bytes.push(ct);
+                        bytes.extend_from_slice(&[0u8; 3]);
+                        bytes.extend_from_slice(&(traces.len() as u32).to_le_bytes());
+                        for tr in &traces {
+                            bytes.push(tr.depth);
+                            bytes.push(if tr.exact { 1 } else { 0 });
+                            let ms: Vec<(Move, i32)> = tr
+                                .moves
+                                .iter()
+                                .copied()
+                                .filter(|(m, _)| !m.is_pass())
+                                .take(u16::MAX as usize)
+                                .collect();
+                            bytes.extend_from_slice(&(ms.len() as u16).to_le_bytes());
+                            bytes.extend_from_slice(&tr.nodes.to_le_bytes());
+                            bytes.extend_from_slice(&tr.score.to_le_bytes());
+                            let bk = tr.best.map(ref_move_key).unwrap_or(0);
+                            bytes.extend_from_slice(&bk.to_le_bytes());
+                            bytes.extend_from_slice(&0u32.to_le_bytes());
+                            for (m, q) in ms {
+                                bytes.extend_from_slice(&ref_pack_move(m).to_le_bytes());
+                                bytes.extend_from_slice(&(q.clamp(-30000, 30000) as i16).to_le_bytes());
+                            }
+                        }
+                    }
+                    let p = format!("{out_dir}/chunk_{id:05}.bin");
+                    let tmp = format!("{p}.tmp");
+                    fs::write(&tmp, &bytes).map_err(|e| format!("{tmp}: {e}"))?;
+                    fs::rename(&tmp, &p).map_err(|e| format!("{p}: {e}"))?;
+                    eprintln!(
+                        "pareto-relabel: chunk {}/{} saved ({} positions)",
+                        id + 1,
+                        n_chunks,
+                        hi - lo
+                    );
+                }
+                Ok(())
+            }));
+        }
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("relabel worker panicked".into())))
+            .collect()
+    });
+    for r in results {
+        if let Err(e) = r {
+            eprintln!("pareto-relabel: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    eprintln!("pareto-relabel: DONE {n_chunks} chunks -> {out_dir}");
+    ExitCode::SUCCESS
+}
+
+fn sigmoid400(q: f64) -> f64 {
+    1.0 / (1.0 + (-q / 400.0).exp())
+}
+
+fn huber_wdl(d: f64, delta: f64) -> f64 {
+    let a = d.abs();
+    if a <= delta {
+        0.5 * a * a
+    } else {
+        delta * (a - 0.5 * delta)
+    }
+}
+
+fn pareto_eval_one(
+    se: &mut Searcher,
+    fr: &RefFrame,
+    max_nodes: Option<u64>,
+    max_depth: u8,
+) -> Option<EvalMetric> {
+    se.reset_for_new_game();
+    let limits = SearchLimits {
+        time: None,
+        max_nodes,
+        max_depth,
+    };
+    let r = se.search_bz(&fr.board, &limits);
+    let best = r.best?;
+    let key = ref_move_key(best);
+    let chosen_q = fr.moves.iter().find(|&&(k, _)| k == key).map(|&(_, q)| q)?;
+    let wbest = sigmoid400(fr.best_q as f64);
+    let wchosen = sigmoid400(chosen_q as f64);
+    let regret = (wbest - wchosen).max(0.0);
+    let wval = sigmoid400(r.score as f64);
+    let verr = wval - wbest;
+    Some(EvalMetric {
+        regret,
+        blunder: regret > 0.15,
+        huber: huber_wdl(verr, 0.05),
+        value_err: verr,
+        nodes: r.nodes,
+        depth: r.depth,
+    })
+}
+
+fn pareto_compare_cmd(args: &[String]) -> ExitCode {
+    use std::collections::HashMap;
+    use std::io::Write as _;
+    let base_p = match flag_str(args, "--base") {
+        Some(p) => p,
+        None => {
+            eprintln!("pareto-compare: --base <dump.tsv> required");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cand_p = match flag_str(args, "--cand") {
+        Some(p) => p,
+        None => {
+            eprintln!("pareto-compare: --cand <dump.tsv> required");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[derive(Clone, Copy)]
+    struct Row {
+        regret: f64,
+        blunder: f64,
+        huber: f64,
+        nodes: f64,
+    }
+    let load = |path: &str| -> Result<HashMap<(String, u32), Row>, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut m = HashMap::new();
+        for line in text.lines() {
+            let t: Vec<&str> = line.split('\t').collect();
+            if t.len() < 7 {
+                continue;
+            }
+            let pos: u32 = t[1].parse().map_err(|_| format!("{path}: bad pos {}", t[1]))?;
+            let row = Row {
+                regret: t[2].parse().unwrap_or(0.0),
+                blunder: t[3].parse().unwrap_or(0.0),
+                huber: t[4].parse().unwrap_or(0.0),
+                nodes: t[6].parse().unwrap_or(0.0),
+            };
+            m.insert((t[0].to_string(), pos), row);
+        }
+        Ok(m)
+    };
+    let base = match load(&base_p) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("pareto-compare: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cand = match load(&cand_p) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("pareto-compare: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut labels: Vec<String> = base
+        .keys()
+        .filter(|(k, _)| cand.contains_key(&(k.clone(), 0)) || cand.keys().any(|(ck, _)| ck == k))
+        .map(|(k, _)| k.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    labels.sort();
+    let mut rng: u64 = 0xC0FFEE_1234_5678;
+    let mut next = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for label in labels {
+        let mut diffs: Vec<f64> = Vec::new();
+        let mut hdiffs: Vec<f64> = Vec::new();
+        let (mut nb, mut nc, mut bb, mut bc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut sb_nodes, mut sc_nodes) = (0.0f64, 0.0f64);
+        let mut ratios: Vec<f64> = Vec::new();
+        let mut cand_pos: Vec<u32> = cand.keys().filter(|(k, _)| *k == label).map(|(_, p)| *p).collect();
+        cand_pos.sort();
+        for pos in cand_pos {
+            if let (Some(b), Some(c)) = (base.get(&(label.clone(), pos)), cand.get(&(label.clone(), pos))) {
+                diffs.push(c.regret - b.regret);
+                hdiffs.push(c.huber - b.huber);
+                nb += 1.0;
+                nc += 1.0;
+                bb += b.blunder;
+                bc += c.blunder;
+                sb_nodes += b.nodes;
+                sc_nodes += c.nodes;
+                if b.nodes > 0.0 {
+                    ratios.push(c.nodes / b.nodes);
+                }
+            }
+        }
+        if diffs.is_empty() {
+            continue;
+        }
+        let n = diffs.len();
+        let mean = diffs.iter().sum::<f64>() / n as f64;
+        let mean_h = hdiffs.iter().sum::<f64>() / n as f64;
+        let mut boots: Vec<f64> = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let mut s = 0.0;
+            for _ in 0..n {
+                s += diffs[(next() % n as u64) as usize];
+            }
+            boots.push(s / n as f64);
+        }
+        boots.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let lo = boots[25];
+        let hi = boots[974];
+        let nodes_ratio = if sb_nodes > 0.0 { sc_nodes / sb_nodes } else { 0.0 };
+        let ratio_mean = if ratios.is_empty() { 0.0 } else { ratios.iter().sum::<f64>() / ratios.len() as f64 };
+        println!(
+            "PARETO_PAIR cfg={label} n={n} delta_regret={mean:+.5} ci95=[{lo:+.5},{hi:+.5}] delta_huber={mean_h:+.6} blunder_base={:.4} blunder_cand={:.4} delta_blunder={:+.4} nodes_ratio={nodes_ratio:.4} mean_paired_node_ratio={ratio_mean:.4}",
+            bb / nb.max(1.0),
+            bc / nc.max(1.0),
+            (bc - bb) / nb.max(1.0)
+        );
+    }
+    let _ = std::io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
+fn pareto_eval_cmd(args: &[String]) -> ExitCode {
+    let shard = match flag_str(args, "--ref-shard") {
+        Some(s) => s,
+        None => {
+            eprintln!("pareto-eval: --ref-shard <rootq_full/s0000.bin> required");
+            return ExitCode::FAILURE;
+        }
+    };
+    let max_pos = flag_int(args, "--ref-positions").unwrap_or(800) as usize;
+    let ref_depth_sel = flag_int(args, "--ref-depth").unwrap_or(0).clamp(0, 63) as u8;
+    let ref_limit = flag_int(args, "--ref-limit").unwrap_or(0).max(0) as usize;
+    let node_budgets: Vec<u64> = flag_str(args, "--nodes")
+        .unwrap_or_else(|| "10000,30000,100000".into())
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let depths: Vec<u8> = flag_str(args, "--depth")
+        .unwrap_or_else(|| "10,12".into())
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let threads = flag_int(args, "--threads").unwrap_or(8).clamp(1, 64) as usize;
+    let nnue_spec = resolve_nnue_spec(&network_flag(args));
+    let nn = match load_nnue_spec(&nnue_spec) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pareto-eval: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "pareto-eval: network={}, positions={}, nodes={:?}, depths={:?}, threads={threads}",
+        network_description(&nnue_spec),
+        max_pos,
+        node_budgets,
+        depths
+    );
+    let refs = match pareto_load_refs(&shard, max_pos, ref_depth_sel) {
+        Ok(r) => std::sync::Arc::new(r),
+        Err(e) => {
+            eprintln!("pareto-eval: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if refs.is_empty() {
+        eprintln!("pareto-eval: no clean reference frames loaded");
+        return ExitCode::FAILURE;
+    }
+    let refs = if ref_limit > 0 && ref_limit < refs.len() {
+        // deterministic evenly-spaced subset across loaded positions
+        let r = std::sync::Arc::try_unwrap(refs).unwrap_or_else(|_| panic!("refs shared"));
+        let step = r.len() as f64 / ref_limit as f64;
+        let sub: Vec<RefFrame> = (0..ref_limit)
+            .map(|i| r[((i as f64 + 0.5) * step) as usize % r.len()].clone())
+            .collect();
+        eprintln!("pareto-eval: ref-limit {ref_limit}/{} positions", r.len());
+        std::sync::Arc::new(sub)
+    } else {
+        refs
+    };
+    let n_cfg = node_budgets.len() + depths.len();
+    let per_thread = (refs.len() + threads - 1) / threads;
+    let metrics: Vec<Vec<Vec<Option<EvalMetric>>>> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for ti in 0..threads {
+            let lo = ti * per_thread;
+            if lo >= refs.len() {
+                break;
+            }
+            let hi = (lo + per_thread).min(refs.len());
+            let refs = std::sync::Arc::clone(&refs);
+            let nn_ref = nn.as_ref();
+            let budgets_ref = &node_budgets;
+            let depths_ref = &depths;
+            hs.push(s.spawn(move || -> Vec<Vec<Option<EvalMetric>>> {
+                let mut se = Searcher::new_unconfigured();
+                se.set_nnue(nn_ref);
+                let mut local = vec![Vec::with_capacity(hi - lo); n_cfg];
+                for fr in &refs[lo..hi] {
+                    for (ci, &budget) in budgets_ref.iter().enumerate() {
+                        local[ci].push(pareto_eval_one(&mut se, fr, Some(budget), 255));
+                    }
+                    for (di, &d) in depths_ref.iter().enumerate() {
+                        let ci = budgets_ref.len() + di;
+                        local[ci].push(pareto_eval_one(&mut se, fr, None, d));
+                    }
+                }
+                local
+            }));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut dump_w = flag_str(args, "--dump").map(|p| {
+        let f = std::fs::File::create(&p).unwrap_or_else(|e| panic!("dump {p}: {e}"));
+        std::io::BufWriter::new(f)
+    });
+    // merge per-thread vectors preserving position order per config
+    for ci in 0..n_cfg {
+        let (mode, label) = if ci < node_budgets.len() {
+            ("nodes", format!("{}", node_budgets[ci]))
+        } else {
+            ("depth", format!("{}", depths[ci - node_budgets.len()]))
+        };
+        let mut n = 0usize;
+        let mut missing = 0usize;
+        let mut sreg = 0.0f64;
+        let mut shub = 0.0f64;
+        let mut sverr = 0.0f64;
+        let mut snodes = 0.0f64;
+        let mut sdep = 0.0f64;
+        let mut blunders = 0usize;
+        let mut regrets: Vec<f64> = Vec::new();
+        let mut b_n = [0usize; 32];
+        let mut b_reg = [0.0f64; 32];
+        let mut b_bl = [0usize; 32];
+        // thread chunks preserve lo..hi; concatenating them aligns with refs order
+        let mut pos_idx = 0usize;
+        for (ti, th) in metrics.iter().enumerate() {
+            for (_j, m) in th[ci].iter().enumerate() {
+                let fr = &refs[pos_idx];
+                pos_idx += 1;
+                match m {
+                    Some(m) => {
+                        if let Some(w) = dump_w.as_mut() {
+                            use std::io::Write as _;
+                            let _ = writeln!(
+                                w,
+                                "{mode}:{label}\t{pos_idx}\t{:.6}\t{}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+                                m.regret,
+                                if m.blunder { 1 } else { 0 },
+                                m.huber,
+                                m.value_err,
+                                m.nodes,
+                                m.depth,
+                                fr.bucket
+                            );
+                        }
+                        n += 1;
+                        sreg += m.regret;
+                        shub += m.huber;
+                        sverr += m.value_err;
+                        snodes += m.nodes as f64;
+                        sdep += m.depth as f64;
+                        if m.blunder {
+                            blunders += 1;
+                        }
+                        regrets.push(m.regret);
+                        b_n[fr.bucket] += 1;
+                        b_reg[fr.bucket] += m.regret;
+                        if m.blunder {
+                            b_bl[fr.bucket] += 1;
+                        }
+                    }
+                    None => {
+                        missing += 1;
+                        pos_idx += 0;
+                    }
+                }
+            }
+            let _ = ti;
+        }
+        regrets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = if regrets.is_empty() {
+            0.0
+        } else {
+            regrets[((regrets.len() as f64 * 0.95) as usize).min(regrets.len() - 1)]
+        };
+        println!(
+            "PARETO_SUMMARY mode={mode} value={label} n={n} missing={missing} mean_regret={:.5} p95_regret={:.5} blunder_rate={:.4} huber_wdl={:.5} mean_value_err={:+.4} mean_nodes={:.0} mean_depth={:.2}",
+            if n > 0 { sreg / n as f64 } else { 0.0 },
+            p95,
+            if n > 0 { blunders as f64 / n as f64 } else { 0.0 },
+            if n > 0 { shub / n as f64 } else { 0.0 },
+            if n > 0 { sverr / n as f64 } else { 0.0 },
+            if n > 0 { snodes / n as f64 } else { 0.0 },
+            if n > 0 { sdep / n as f64 } else { 0.0 },
+        );
+        for b in 0..32 {
+            if b_n[b] > 0 {
+                println!(
+                    "PARETO_BUCKET mode={mode} value={label} bucket={b} n={} mean_regret={:.5} blunder_rate={:.4}",
+                    b_n[b],
+                    b_reg[b] / b_n[b] as f64,
+                    b_bl[b] as f64 / b_n[b] as f64
+                );
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn bench_cmd(

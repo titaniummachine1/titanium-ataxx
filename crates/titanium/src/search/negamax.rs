@@ -3,9 +3,9 @@
 use super::bz::{bz_terminal_score_counts, placement_snap, terminal_score};
 use super::eval::evaluate;
 use super::knobs::{
-    knob_bucket, K_CONT_HIST, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
-    K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_LMR, K_IMP_RFP, K_LMP, K_LMR_HALF, K_LMR_HIST, K_LMR_MIN,
-    K_LMR_PV, K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SLMR,
+    knob_bucket, K_FP_BASE, K_FP_D, K_FP_MIN, K_FP_MUL, K_FUT_DIS, K_FUT_DIV,
+    K_FUT_EXT, K_FUT_MIN, K_IIR, K_IMP_RFP, K_LMP, K_LMR_MIN,
+    K_PC_D, K_PC_K, K_PC_R, K_PC_T, K_POL, K_RFP, K_RFP_DIS, K_SE_D, K_SE_M, K_SLMR,
     K_SLMR_BASE, K_SLMR_CAP, K_SLMR_DIS, K_SLMR_DIV, K_SLMR_DSOFT, K_SLMR_HIST, K_SLMR_IMP,
     K_SLMR_POL, K_SLMR_PV, K_SN_BIAS, K_SN_D1,
 };
@@ -202,7 +202,7 @@ impl Searcher<'_> {
                         return s;
                     }
                 }
-            } else if depth >= self.knobs[kbi].v[K_IIR] as u32 && !at_bz_horizon {
+            } else if depth >= self.knob_at(kbi, depth).v[K_IIR] as u32 && !at_bz_horizon {
                 depth -= 1;
             }
         }
@@ -222,9 +222,8 @@ impl Searcher<'_> {
         let declining = prev2_eval != i32::MIN && static_eval <= prev2_eval;
         self.stack.static_evals[ply as usize] = static_eval;
         let prev_to = self.stack.prev_to[ply as usize];
-        let cont_w = self.knobs[kbi].v[K_CONT_HIST];
-        let slmr_mode = self.knobs[kbi].v[K_SLMR];
-        let slmr_hist_w = self.knobs[kbi].v[K_SLMR_HIST];
+        let slmr_mode = self.knob_at(kbi, depth).v[K_SLMR];
+        let slmr_hist_w = self.knob_at(kbi, depth).v[K_SLMR_HIST];
 
         // Fail-high static pruning (beta-side RFP, Track C1): fills the d=1..4
         // beta-side pruning gap in Botzone (where NMP is disabled and ProbCut
@@ -241,8 +240,8 @@ impl Searcher<'_> {
         {
             let clone_targets = (box1(b.occ[b.turn as usize]) & b.empty()).count_ones();
             if clone_targets >= 2 {
-                let fh_margin = self.knobs[kbi].v[K_RFP + (depth - 1) as usize]
-                    + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7);
+                let fh_margin = self.knob_at(kbi, depth).v[K_RFP + (depth - 1) as usize]
+                    + ((node_dis * self.knob_at(kbi, depth).v[K_RFP_DIS]) >> 7);
                 if static_eval - fh_margin >= beta {
                     self.heuristic_used = true;
                     self.work_add(|w| w.rfp_cuts += 1);
@@ -262,12 +261,12 @@ impl Searcher<'_> {
             && beta.abs() < MATE_BOUND
         {
             let rfp_imp_cut = if declining {
-                self.knobs[kbi].v[K_IMP_RFP]
+                self.knob_at(kbi, depth).v[K_IMP_RFP]
             } else {
                 0
             };
-            let rfp_margin = self.knobs[kbi].v[K_RFP + (depth.max(1) - 1) as usize]
-                + ((node_dis * self.knobs[kbi].v[K_RFP_DIS]) >> 7);
+            let rfp_margin = self.knob_at(kbi, depth).v[K_RFP + (depth.max(1) - 1) as usize]
+                + ((node_dis * self.knob_at(kbi, depth).v[K_RFP_DIS]) >> 7);
             let rfp_eff_margin = if rfp_imp_cut > 0 {
                 (rfp_margin - rfp_imp_cut).max(0)
             } else {
@@ -350,7 +349,7 @@ impl Searcher<'_> {
                 }
                 if !is_rep {
                     let mut tt_ext: u32 = 0;
-                    let se_d = self.knobs[kbi].v[K_SE_D];
+                    let se_d = self.knob_at(kbi, depth).v[K_SE_D];
                     if se_d > 0
                         && excluded == 0
                         && ply > 0
@@ -361,7 +360,7 @@ impl Searcher<'_> {
                         && !(BZ && (n_banned > 0 || at_bz_horizon))
                         && (ply as usize) < MAX_PLY - 4
                     {
-                        let se_m = self.knobs[kbi].v[K_SE_M];
+                        let se_m = self.knob_at(kbi, depth).v[K_SE_M];
                         let s_beta = (tt_entry_score - se_m * depth as i32).max(-MATE_BOUND + 1);
                         let s_depth = (depth - 1) / 2;
                         self.stack.pre_eval[ply as usize] = pack_eval_dis(static_eval, node_dis);
@@ -414,9 +413,6 @@ impl Searcher<'_> {
                         move_idx = 1;
                         if score <= alpha {
                             self.hist_add(b.turn as usize, m, -((depth * depth) as i32));
-                            if cont_w > 0 {
-                                self.cont_hist_add(prev_to, m.to, -((depth * depth) as i32));
-                            }
                             if slmr_mode > 0 && slmr_hist_w > 0 {
                                 tried_moves[0] = m;
                                 n_tried = 1;
@@ -438,13 +434,6 @@ impl Searcher<'_> {
                                         m,
                                         HIST_SCALE * (depth * depth) as i32,
                                     );
-                                    if cont_w > 0 {
-                                        self.cont_hist_add(
-                                            prev_to,
-                                            m.to,
-                                            HIST_SCALE * (depth * depth) as i32,
-                                        );
-                                    }
                                 }
                                 if BZ {
                                     self.bz_ply[ply as usize].tainted = tainted;
@@ -467,14 +456,9 @@ impl Searcher<'_> {
             } else {
                 self.owned_policy.as_ref()
             };
-            let cont_arg = if cont_w > 0 && prev_to < 49 {
-                Some((&*self.cont_hist, prev_to, cont_w))
-            } else {
-                None
-            };
             let pw = match (active_pol, self.nnue) {
                 (Some(pol), Some(_)) if depth >= self.pol_min => {
-                    let k = self.knobs[kbi].v[K_POL];
+                    let k = self.knob_at(kbi, depth).v[K_POL];
                     let base_w = if k == 100 {
                         self.pol_w
                     } else {
@@ -490,7 +474,6 @@ impl Searcher<'_> {
                         ply,
                         &self.killers,
                         &self.history,
-                        cont_arg,
                         Some((pol.head(b), w)),
                     );
                     w as i32
@@ -504,7 +487,6 @@ impl Searcher<'_> {
                         ply,
                         &self.killers,
                         &self.history,
-                        cont_arg,
                         None,
                     );
                     0
@@ -522,7 +504,7 @@ impl Searcher<'_> {
         // Top-3 Smart ProbCut (Track C123): verify only top-3 ordered moves from
         // `list` at ply+1 with a NEGATED zero-window (-move_pc_beta, -move_pc_beta + 1),
         // tighter static entry gate (+60), stat_hist beta modulation, and quiet node_dis extra R.
-        let pc_d = self.knobs[kbi].v[K_PC_D] as u32;
+        let pc_d = self.knob_at(kbi, depth).v[K_PC_D] as u32;
         if excluded == 0
             && null_allowed
             && !(BZ && (n_banned > 0 || at_bz_horizon))
@@ -531,9 +513,9 @@ impl Searcher<'_> {
             && beta - alpha == 1
             && beta.abs() < MATE_BOUND
         {
-            let (pc_t, pc_k) = (self.knobs[kbi].v[K_PC_T], self.knobs[kbi].v[K_PC_K]);
+            let (pc_t, pc_k) = (self.knob_at(kbi, depth).v[K_PC_T], self.knob_at(kbi, depth).v[K_PC_K]);
             let pc_beta = beta + pc_t + ((node_dis * pc_k) >> 7);
-            let pc_r_base = self.knobs[kbi].v[K_PC_R] as u32;
+            let pc_r_base = self.knob_at(kbi, depth).v[K_PC_R] as u32;
             let pc_r = pc_r_base + u32::from(node_dis < 80 && depth >= pc_d + 2);
             let pc_depth = depth.saturating_sub(1 + pc_r);
             let tt_upper_blocks = tt_entry_flag == FLAG_UPPER
@@ -616,7 +598,7 @@ impl Searcher<'_> {
         }
 
         let mut sn_parent: Option<crate::smallnet::Acc> = None;
-        let mut lmr_cnt = 0i32;
+
         let mut max_raw_ord = i32::MIN;
         let (k1, k2) = self.killers[ply as usize];
         loop {
@@ -626,20 +608,8 @@ impl Searcher<'_> {
                 && (!BZ || n_banned == 0)
                 && !self.stack.lists[ply as usize].is_empty()
             {
-                let kn = &self.knobs[kbi].v;
-                if slmr_mode == 0 {
-                    let lmr_dec = if declining { kn[K_IMP_LMR] } else { 0 };
-                    let lmr_keep = if is_pv && kn[K_LMR_PV] > 0 { 1 } else { 0 }
-                        + if kn[K_LMR_HIST] > 0 { 2 } else { 0 };
-                    if move_idx >= kn[K_LMR_MIN] as usize
-                        && depth as i32 * kn[K_LMR_HALF] / (kn[K_LMR_HALF] + lmr_cnt + lmr_dec)
-                            + lmr_keep
-                            <= 0
-                    {
-                        self.heuristic_used = true;
-                        break;
-                    }
-                } else if depth == 1 && move_idx > kn[K_LMR_MIN] as usize {
+                let kn = &self.knob_at(kbi, depth).v;
+                if depth == 1 && move_idx > kn[K_LMR_MIN] as usize {
                     self.heuristic_used = true;
                     break;
                 }
@@ -714,32 +684,8 @@ impl Searcher<'_> {
             }
 
             let mut new_depth = depth as i32;
-            if slmr_mode == 0 {
-                if move_idx >= self.knobs[kbi].v[K_LMR_MIN] as usize && !at_bz_horizon {
-                    let half = self.knobs[kbi].v[K_LMR_HALF];
-                    let lmr_dec = if declining {
-                        self.knobs[kbi].v[K_IMP_LMR]
-                    } else {
-                        0
-                    };
-                    new_depth = depth as i32 * half / (half + lmr_cnt + lmr_dec);
-                    lmr_cnt += 1;
-                    if is_pv && self.knobs[kbi].v[K_LMR_PV] > 0 {
-                        new_depth = (new_depth + 1).min(depth as i32);
-                    }
-                    let lmr_hist_div = self.knobs[kbi].v[K_LMR_HIST];
-                    if lmr_hist_div > 0 {
-                        let (hf, ht) = order::hist_key(m);
-                        let mut h = self.history[b.turn as usize][hf][ht];
-                        if cont_w > 0 && prev_to < 49 {
-                            h += self.cont_hist[prev_to as usize][ht] as i32 * cont_w;
-                        }
-                        let adj = (h / (lmr_hist_div * 64)).clamp(-2, 2);
-                        new_depth = (new_depth + adj).clamp(0, depth as i32);
-                    }
-                }
-            } else if depth >= 2 && move_idx >= 1 && !at_bz_horizon {
-                let kn = &self.knobs[kbi].v;
+            if slmr_mode > 0 && depth >= 2 && move_idx >= 1 && !at_bz_horizon {
+                let kn = &self.knob_at(kbi, depth).v;
                 let logit_gap_64 = if pol_w_eff > 0 {
                     (((max_raw_ord - raw_ord).max(0) as i64 * 64) / pol_w_eff as i64).min(512)
                         as i32
@@ -754,10 +700,9 @@ impl Searcher<'_> {
                 };
                 let r = smart_reduction(
                     SmartLmrParams {
-                        mode: slmr_mode,
+
                         base: kn[K_SLMR_BASE],
                         div: kn[K_SLMR_DIV],
-                        half: kn[K_LMR_HALF],
                         pol: kn[K_SLMR_POL],
                         hist: slmr_hist_w,
                         pv: kn[K_SLMR_PV],
@@ -775,31 +720,12 @@ impl Searcher<'_> {
                     node_dis,
                     is_killer,
                 );
-                let hist_h = {
-                    let (hf, ht) = order::hist_key(m);
-                    self.history[b.turn as usize][hf][ht]
-                };
-                let caps = b.captures(m.to);
-                // D3177 tactical guard: never collapse capturing/tactical moves to depth 1.
-                let tactical = caps >= 4 || (!m.is_clone() && caps > 0);
-                // D3161/D3177: ~0% policy prior moves get maximum LMR reduction unless
-                // PV, killer, positive stat/history, or a capture/tactical move overrides.
-                let r = if logit_gap_64 >= super::lmr::zero_policy_gap_64()
-                    && !is_pv
-                    && !is_killer
-                    && stat_h <= 0
-                    && hist_h <= 0
-                    && !tactical
-                {
-                    depth as i32 - 1
-                } else {
-                    r
-                };
+
                 new_depth = (depth as i32 - r).clamp(1, depth as i32);
             }
 
             let mut child_eval = i32::MIN;
-            if move_idx >= self.knobs[kbi].v[K_FUT_MIN] as usize
+            if move_idx >= self.knob_at(kbi, depth).v[K_FUT_MIN] as usize
                 && !at_bz_horizon
                 && new_depth > 0
                 && alpha.abs() < MATE_BOUND
@@ -878,9 +804,7 @@ impl Searcher<'_> {
             move_idx += 1;
             if score <= alpha {
                 self.hist_add(b.turn as usize, m, -((depth * depth) as i32));
-                if cont_w > 0 {
-                    self.cont_hist_add(prev_to, m.to, -((depth * depth) as i32));
-                }
+
             }
             if score > best {
                 best = score;
@@ -923,9 +847,7 @@ impl Searcher<'_> {
                 bm,
                 HIST_SCALE * (depth * depth) as i32,
             );
-            if cont_w > 0 {
-                self.cont_hist_add(prev_to, bm.to, HIST_SCALE * (depth * depth) as i32);
-            }
+
         }
         if BZ {
             self.bz_ply[ply as usize].tainted = tainted;
@@ -983,14 +905,14 @@ impl Searcher<'_> {
                     static_eval,
                     hand,
                 );
-                let sn_d1 = self.knobs[kbi].v[K_SN_D1];
+                let sn_d1 = self.knob_at(kbi, depth).v[K_SN_D1];
                 let sn_pruned = if *new_depth == 1 && sn_d1 > 0 {
                     alpha.saturating_add(lo) >= sn_d1 - 100
                 } else {
-                    let sn_bias = self.knobs[kbi].v[K_SN_BIAS];
+                    let sn_bias = self.knob_at(kbi, depth).v[K_SN_BIAS];
                     *new_depth
                         - (alpha.saturating_add(lo).saturating_add(sn_bias)
-                            / self.knobs[kbi].v[K_FUT_DIV])
+                            / self.knob_at(kbi, depth).v[K_FUT_DIV])
                             .clamp(0, 64)
                         <= 0
                 };
@@ -1025,10 +947,10 @@ impl Searcher<'_> {
         } else {
             self.leaf_eval_with_dis(child)
         };
-        let vol_credit = (child_dis * self.knobs[kbi].v[K_FUT_DIS]) >> 7;
+        let vol_credit = (child_dis * self.knob_at(kbi, depth).v[K_FUT_DIS]) >> 7;
         let shortfall = alpha.saturating_add(ce) - vol_credit;
-        *new_depth -= (shortfall / self.knobs[kbi].v[K_FUT_DIV]).clamp(0, 64);
-        if child_dis > self.knobs[kbi].v[K_FUT_EXT] && *new_depth < depth as i32 {
+        *new_depth -= (shortfall / self.knob_at(kbi, depth).v[K_FUT_DIV]).clamp(0, 64);
+        if child_dis > self.knob_at(kbi, depth).v[K_FUT_EXT] && *new_depth < depth as i32 {
             *new_depth += 1;
         }
         Some(pack_eval_dis(ce, child_dis))
@@ -1045,18 +967,6 @@ impl Searcher<'_> {
                     *h = *h * 4 / 5;
                 }
             }
-        }
-    }
-
-    /// Continuation history `[prev_to][to]` gravity update clamped to +-16384.
-    #[inline]
-    fn cont_hist_add(&mut self, prev_to: u8, to: u8, add: i32) {
-        if prev_to < 49 {
-            let e = &mut self.cont_hist[prev_to as usize][to as usize];
-            let cur = *e as i32;
-            let bonus = add.clamp(-16384, 16384);
-            let next = cur + bonus - (cur * bonus.abs()) / 16384;
-            *e = next.clamp(-16384, 16384) as i16;
         }
     }
 
