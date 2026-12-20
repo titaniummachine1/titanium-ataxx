@@ -34,6 +34,10 @@ fn main() -> ExitCode {
     if let Some(n) = flag_int(&args, "--ecache-bits") {
         titanium::search::set_ecache_bits(n as usize);
     }
+    // --zero-pol-gap N: zero-policy clamp logit-gap threshold in 1/64-logit units (D3161 experiment)
+    if let Some(g) = flag_int(&args, "--zero-pol-gap") {
+        titanium::search::set_zero_policy_gap(g as i32);
+    }
     // --tune a=1,b@3=2: search knobs per NNUE empties bucket (D1326; `tune-list` prints every knob and its default)
     if let Some(t) = flag_str(&args, "--tune") {
         if let Err(e) = titanium::search::set_knobs(&t) {

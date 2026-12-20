@@ -6,6 +6,25 @@ use std::sync::OnceLock;
 
 pub(super) const STAT_HIST_MAX: i32 = 16_384;
 
+/// Zero-policy logit-gap threshold in 1/64-logit units (D3161; env or CLI override for sweep).
+static ZERO_POLICY_GAP_64: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(512);
+
+pub fn set_zero_policy_gap(g: i32) {
+    ZERO_POLICY_GAP_64.store(g.clamp(64, 512), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn zero_policy_gap_64() -> i32 {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        if let Ok(v) = std::env::var("TI_ZERO_POL_GAP") {
+            if let Ok(g) = v.parse::<i32>() {
+                set_zero_policy_gap(g);
+            }
+        }
+    });
+    ZERO_POLICY_GAP_64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ln_table() -> &'static [[i32; 64]; 64] {
     static TBL: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
     TBL.get_or_init(|| {

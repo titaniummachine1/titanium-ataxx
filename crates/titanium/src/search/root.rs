@@ -5,7 +5,7 @@ use super::knobs::{
     fut_sn_on, knob_bucket, K_ASP_W, K_LMR_HALF, K_LMR_MIN, K_POL, K_ROOT_LMR, K_ROOT_POL,
     K_ROOT_PVS, K_ROOT_TT, K_SLMR_HIST,
 };
-use super::order::gen_and_score_into;
+use super::order::{gen_and_score_into, hist_key, kill_key};
 use super::tt::{score_to_tt, FLAG_EXACT};
 use super::types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
 use super::{Searcher, INF, MATE, MATE_BOUND, MAX_PLY};
@@ -307,6 +307,46 @@ impl Searcher<'_> {
             }
         }
 
+        // D3161 root zero-policy clamp: moves whose policy logit is >= 8 below the best
+        // root policy logit (essentially 0% prior) get maximum root LMR reduction unless
+        // they are killers or have positive history.
+        let mut root_zero_pol = [false; 256];
+        {
+            let active_pol = if root_pol && self.nnue.is_some() {
+                if self.pol_explicit {
+                    self.policy
+                } else {
+                    self.owned_policy.as_ref()
+                }
+            } else {
+                None
+            };
+            if let Some(pol) = active_pol {
+                let head = pol.head(b);
+                let mut kc = crate::policy::KCache::new();
+                let mut logits = [0f32; 256];
+                let mut best_z = f32::NEG_INFINITY;
+                for i in 0..n_root {
+                    let z = head.logit_k(b, root_moves[i], &mut kc);
+                    logits[i] = z;
+                    if z > best_z {
+                        best_z = z;
+                    }
+                }
+                let (rk1, rk2) = self.killers[0];
+                for i in 0..n_root {
+                    let m = root_moves[i];
+                    let gap_64 = ((best_z - logits[i]) * 64.0) as i32;
+                    let kk = kill_key(m);
+                    let killer = kk == rk1 || kk == rk2;
+                    let (hf, ht) = hist_key(m);
+                    let hist_h = self.history[b.turn as usize][hf][ht];
+                    root_zero_pol[i] =
+                        gap_64 >= super::lmr::zero_policy_gap_64() && !killer && hist_h <= 0;
+                }
+            }
+        }
+
         let mut has_completed_iter = false;
         result.iters = Vec::with_capacity(24);
         let asp_w = self.knobs[root_kbi].v[K_ASP_W];
@@ -388,6 +428,10 @@ impl Searcher<'_> {
                             if scout_depth < u32::from(depth - 1) {
                                 self.heuristic_used = true;
                             }
+                        }
+                        if root_zero_pol[i] {
+                            scout_depth = 0;
+                            self.heuristic_used = true;
                         }
                         score = -self.negamax::<BZ>(
                             &child,

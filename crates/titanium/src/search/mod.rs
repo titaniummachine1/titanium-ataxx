@@ -21,6 +21,7 @@ pub use knobs::{
     bundled_knobs, fut_sn_on, knob_list, knob_table, parse_knobs, set_fut_sn, set_knobs, Knobs,
     KNOB_BUCKETS, KNOB_DEFAULT, KNOB_NAMES, NKNOB,
 };
+pub use lmr::set_zero_policy_gap;
 pub use root::best_move;
 pub use tt::{pack_eval_dis, set_ecache_bits, unpack_eval_dis, Tt};
 pub use types::{IterSnap, SearchLimits, SearchResult, StopReason, WorkStats};
