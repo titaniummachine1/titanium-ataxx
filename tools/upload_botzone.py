@@ -57,9 +57,19 @@ def upload_to_botzone(email: str, password: str, so_bytes: bytes, py_bytes: byte
                 print(f"Upload attempt {attempt} failed: {type(exc).__name__}: {exc}")
             time.sleep(5 * attempt)
 
-    # NOTE (user order 2026-12-20, supersedes 2026-11-21): this script must NEVER
-    # touch bot-level settings (opensource / keep_running / simpleio) via modify.
-    # Version description is ALWAYS the GitHub repo link (stable across uploads).
+    # Step 2: re-assert bot-level flags BEFORE create (user order 2026-12-20):
+    # uploads otherwise reset opensource/description after every push. Owner-set
+    # values: opensource=true, simpleio=true, enable_keep_running=true,
+    # description=GitHub link (supersedes the 2026-11-21 hands-off rule).
+    print("Setting bot flags (opensource, simpleio, keep_running, description)...")
+    r_mod = s.post("https://www.botzone.org.cn/mybots/modify", data={
+        "botid": BOT_ID,
+        "enable_keep_running": "true",
+        "simpleio": "true",
+        "opensource": "true",
+        "description": version_desc[:100],
+    }, timeout=30)
+    print("Modify bot flags response:", r_mod.status_code, r_mod.text[:300])
 
     # Step 3: Create Botzone version (Note: description length must be <= 100 chars!)
     print("Creating Botzone version...")
