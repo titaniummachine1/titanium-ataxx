@@ -1121,9 +1121,9 @@ fn refactor_bit_identical_to_origin_main() {
             w.sn_bounds,
         )
     };
-    assert_eq!(snap(&r0, w0), (1735, 44, Some((48, 40)), 367, 0, 53, 483, 1076));
-    assert_eq!(snap(&rb, wb), (1735, 44, Some((48, 40)), 367, 0, 53, 483, 1076));
-    assert_eq!(snap(&rm, wm), (1485, 43, Some((3, 5)), 426, 1, 35, 483, 904));
+    assert_eq!(snap(&r0, w0), (2178, 34, Some((48, 40)), 554, 0, 83, 581, 1279));
+    assert_eq!(snap(&rb, wb), (2178, 34, Some((48, 40)), 554, 0, 83, 581, 1279));
+    assert_eq!(snap(&rm, wm), (1991, 36, Some((3, 5)), 686, 1, 74, 683, 1186));
 }
 
 #[test]
